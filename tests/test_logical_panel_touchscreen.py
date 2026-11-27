@@ -17,12 +17,27 @@ from agent_deck.rendering.appearance import DeckAppearanceSettings
 from agent_deck.rendering.logical_panel import tokens_panel_plan
 from agent_deck.rendering.logical_panel_touchscreen import (
     render_logical_panel_touchscreen,
+    render_n4_token_strip,
     render_token_usage_touchscreen,
 )
+from agent_deck.rendering.n4_strip import N4_STRIP_SIZE, split_n4_strip
 from agent_deck.rendering.n4pro_panel import (
     N4PRO_BACKGROUND_COLOR,
     N4PRO_LOGICAL_PANEL_VIEWPORT,
 )
+from agent_deck.rendering.status_key import usage_period_color
+
+
+def test_n4_token_trend_crosses_seam() -> None:
+    """验证同一条用量趋势跨接缝，并到达两侧硬件图像的边缘。"""
+
+    period = CodexTokenPeriod.MONTH
+    strip = render_n4_token_strip(_token_snapshot_with_daily_history(), period=period)
+    assert strip.size == N4_STRIP_SIZE
+    tiles = split_n4_strip(strip)
+    color = usage_period_color(period)
+    for key, x in ((13, 175), (14, 0)):
+        assert any(tiles[key].getpixel((x, y)) == color for y in range(29, 73))
 
 
 def test_render_tokens_logical_panel_touchscreen_uses_n4pro_background() -> None:

@@ -40,7 +40,7 @@ _MAX_ASAR_HEADER_BYTES: Final[int] = 32 * 1024 * 1024
 
 _SPRITESHEET_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^webview/assets/"
-    r"(?P<asset_id>[a-z0-9][a-z0-9-]*)-spritesheet-v(?P<asset_revision>[0-9]+)-"
+    r"(?P<asset_id>[a-z0-9][a-z0-9-]*)-spritesheet-v(?P<asset_revision>[0-9]+)[.-]"
     r"[^/]+\.webp$"
 )
 """当前 ChatGPT Desktop 内置宠物资源的稳定文件名形状。"""

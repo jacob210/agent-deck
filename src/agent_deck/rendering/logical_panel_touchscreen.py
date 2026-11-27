@@ -19,6 +19,11 @@ from agent_deck.rendering.appearance import (
     resolve_render_palette,
 )
 from agent_deck.rendering.logical_panel import LogicalPanelPlan, PanelKind, PanelMetric
+from agent_deck.rendering.n4_strip import (
+    N4_STRIP_SIZE,
+    draw_n4_strip_text,
+    n4_strip_text_span,
+)
 from agent_deck.rendering.n4pro_panel import (
     N4PRO_BACKGROUND_COLOR,
     N4PRO_BACKGROUND_SIZE,
@@ -105,6 +110,51 @@ def render_token_usage_touchscreen(
         token_trend=usage_sparkline_values(snapshot, period=period),
         appearance=appearance,
     )
+
+
+def render_n4_token_strip(
+    snapshot: CodexTokenUsageSnapshot,
+    *,
+    period: CodexTokenPeriod,
+    appearance: DeckAppearanceSettings | None = None,
+) -> Image.Image:
+    """保留一张用量总览，让趋势线跨接缝连续绘制。"""
+
+    from agent_deck.rendering.logical_panel import tokens_panel_plan
+
+    palette = _logical_panel_palette(appearance)
+    image = Image.new("RGB", N4_STRIP_SIZE, palette.background)
+    draw = ImageDraw.Draw(image)
+    plan = tokens_panel_plan(snapshot, period=period)
+    label_font = _load_font(12, bold=True)
+    primary_font = _load_font(29, bold=True)
+    detail_font = _load_font(17, bold=True)
+    for slot, (metric, color) in enumerate(
+        zip(plan.metrics, (_GOLD, palette.foreground), strict=True)
+    ):
+        draw_n4_strip_text(draw, metric.value, slot=slot, y=19, font=primary_font, fill=color)
+        draw_n4_strip_text(
+            draw, metric.label, slot=slot, y=53, font=label_font, fill=palette.muted_foreground,
+        )
+    for slot, line in enumerate(plan.lines):
+        label, value = _split_token_detail_line(line)
+        draw_n4_strip_text(
+            draw, label, slot=slot, y=72, font=label_font, fill=palette.muted_foreground,
+        )
+        draw_n4_strip_text(draw, value, slot=slot, y=84, font=detail_font, fill=_PRIMARY)
+    period_color = usage_period_color(period)
+    graph_left, _ = n4_strip_text_span(2)
+    _, graph_right = n4_strip_text_span(3)
+    graph_right -= 12
+    draw.text(
+        (graph_right, 16), usage_period_label(period),
+        font=label_font, fill=period_color, anchor="ra",
+    )
+    _draw_token_trend(
+        draw, values=usage_sparkline_values(snapshot, period=period),
+        bounds=(graph_left, 35, graph_right, 66), color=period_color,
+    )
+    return image
 
 
 def render_logical_panel(

@@ -1,17 +1,19 @@
-"""StreamDock N4 Pro 多 surface 统一渲染适配器。
+"""StreamDock N4/N4 Pro 多 surface 统一渲染适配器。
 
-本模块把 N4 Pro 的背景层和按键图像放在同一次 SDK 设备会话里写入。它不生成业务图像、
+本模块把 N4/N4 Pro 的背景层和按键图像放在同一次 SDK 设备会话里写入。它不生成业务图像、
 不读取 Codex、不维护 daemon 状态、不监听输入；真实副作用仅在调用 writer 时发生：
-枚举 HID 设备、open/init 一次、按顺序写 frame background 和 key images、refresh 并 close。
+枚举 HID 设备、open/init 一次、按顺序写背景和 key images、refresh 并 close。
 
 实测 N4 Pro 上不能把触屏背景和按键图拆成两个独立的 open/init/close sink 来写，否则后一次
 `init()` 或 legacy `set_touchscreen_image` 可能清掉/压住另一层显示。本模块统一使用
-`set_frame_background` 写 800x480 背景层，再写按键图，作为后续真实 daemon renderer 的
-推荐入口。
+`set_frame_background` 写 800x480 背景层；N4 没有该 API 时回退到
+`set_touchscreen_image`，再写按键图，作为真实 daemon renderer 的统一入口。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import tempfile
 import time
 from collections.abc import Mapping
@@ -22,7 +24,14 @@ from typing import Callable, Protocol
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_deck.hardware.streamdock_devices import (
+    StreamDockModel,
+    identify_streamdock_device,
+    select_streamdock_device,
+)
+from agent_deck.hardware.streamdock_n4 import install_n4_input_decoder
 from agent_deck.hardware.streamdock_probe import _prepend_sdk_path_from_env
+from agent_deck.hardware.streamdock_presence import macos_streamdock_session_present
 
 StreamDockInputCallback = Callable[[object, object], None]
 StreamDockN4ProSessionOutputCallback = Callable[[object, bool], str | None]
@@ -45,12 +54,20 @@ _HANDSHAKE_SETTLE_SECONDS = 0.05
 _REMOVED_KEY_IMAGE = Image.new("RGB", (112, 112), (0x0B, 0x0F, 0x16))
 """完整静态键映射删除某键时下发的稳定清屏图，避免旧图留在设备显存。"""
 
+_PLAIN_N4_STATIC_KEY_REFRESH_SECONDS = 1.0
+"""普通 N4 周期性全量重发静态键图的最短间隔。
+
+实测普通 N4 在 `init()` 后会把按键层异步清空：只写一次的静态键图会永久消失，而被持续重写的
+键图可以稳定显示。因此普通 N4 必须按固定节奏重发全部静态键，不能依赖"图片对象没变就跳过"。
+"""
+
 
 class StreamDockN4ProDeviceLike(Protocol):
-    """统一 N4 Pro writer 所需的官方 SDK device 最小协议。
+    """统一 N4/N4 Pro writer 所需的官方 SDK device 最小协议。
 
     入参：协议类本身不接收运行时参数。
-    返回：实现对象需提供 open/init/set_frame_background/set_key_image/refresh/close/getPath。
+    返回：实现对象需提供 open/init/set_key_image/refresh/close/getPath，并提供
+    `set_frame_background` 或 `set_touchscreen_image` 之一。
     错误处理：协议不捕获异常；调用方负责把真实 SDK 异常转换为结果对象。
     副作用：协议声明无副作用；真实实现会访问并修改硬件显示。
     """
@@ -74,7 +91,7 @@ class StreamDockN4ProDeviceLike(Protocol):
         """
 
     def set_frame_background(self, path: str) -> object:
-        """把图片文件下发到 N4 Pro 的临时 frame 背景层。
+        """把图片文件下发到支持该接口的 N4 Pro frame 背景层。
 
         入参：`path` 是本地 JPEG 图片路径。
         返回：SDK 返回值；常见成功值可能是 None 或 0。
@@ -82,13 +99,22 @@ class StreamDockN4ProDeviceLike(Protocol):
         副作用：真实实现会修改 N4 Pro 背景层；该接口实测可与按键图层同时显示。
         """
 
+    def set_touchscreen_image(self, path: str) -> object:
+        """把图片文件下发到 N4 的触屏/背景层。
+
+        入参：`path` 是本地 JPEG 图片路径。
+        返回：SDK 返回值；常见成功值可能是 None 或 0。
+        错误处理：SDK 转换或传输失败可返回非零 TransportResult 或抛异常。
+        副作用：真实实现会修改 N4 的背景层。
+        """
+
     def set_key_image(self, key: int, path: str) -> object:
         """把图片文件下发到指定按键。
 
-        入参：`key` 是 N4 Pro 逻辑按键编号 1-15；`path` 是本地 PNG 图片路径。
+        入参：`key` 是 N4/N4 Pro SDK 逻辑按键编号；`path` 是本地 PNG 图片路径。
         返回：SDK 返回值；常见成功值可能是 None 或 0。
         错误处理：SDK 转换或传输失败可返回非零 TransportResult 或抛异常。
-        副作用：真实实现会修改 N4 Pro 指定按键图标。
+        副作用：真实实现会修改设备指定按键图标。
         """
 
     def refresh(self) -> object:
@@ -195,7 +221,7 @@ class StreamDockN4ProAnimationResult(BaseModel):
 
 
 class StreamDockN4ProPersistentAnimator:
-    """daemon 专用的 N4 Pro 长连接按键动画 sink。
+    """daemon 专用的 N4 系列长连接按键动画 sink。
 
     入参：`manager` 可注入 fake 或官方 DeviceManager；`temp_dir` 控制临时背景 JPEG 目录；
     `sleep` 和 `monotonic` 仅供测试替换。实例会在第一次调用时 open/init N4 Pro，并在后续
@@ -210,6 +236,8 @@ class StreamDockN4ProPersistentAnimator:
         self,
         *,
         manager: StreamDockN4ProManagerLike | None = None,
+        target_model: StreamDockModel | None = None,
+        read_session_presence: Callable[[str], bool | None] | None = None,
         temp_dir: Path | None = None,
         input_callback: StreamDockInputCallback | None = None,
         session_output_callback: StreamDockN4ProSessionOutputCallback | None = None,
@@ -219,7 +247,9 @@ class StreamDockN4ProPersistentAnimator:
     ) -> None:
         """初始化 persistent animator，但不立即访问硬件。
 
-        入参：`manager` 是可选设备管理器；`temp_dir` 是临时背景文件目录；
+        入参：`manager` 是可选设备管理器；`target_model` 限定可打开的型号，None 自动选择；
+        `temp_dir` 是临时背景文件目录；
+        `read_session_presence` 是可注入的 HID 实例存活检查，默认只查询真实 macOS 设备。
         `input_callback` 是可选 SDK input 回调，会在首次 open/init 后注册到 key 和 touch bar；
         `session_output_callback` 在同一已打开会话中应用亮度/灯光等非图像输出；`sleep`/`monotonic`
         用于帧节奏和诊断；`background_wait` 允许测试替换输入唤醒等待器。
@@ -229,6 +259,10 @@ class StreamDockN4ProPersistentAnimator:
         """
 
         self._manager = manager
+        self._target_model = target_model
+        self._read_session_presence = read_session_presence
+        if self._read_session_presence is None and manager is None:
+            self._read_session_presence = macos_streamdock_session_present
         self._temp_dir = temp_dir
         self._input_callback = input_callback
         self._session_output_callback = session_output_callback
@@ -251,6 +285,11 @@ class StreamDockN4ProPersistentAnimator:
         self._has_opened_device = False
         self._device_reconnect_count = 0
         self._device_handshake_count = 0
+        self._last_static_key_refresh_monotonic: float | None = None
+        self._last_background_digest: bytes | None = None
+        self._plain_n4_painted_path = _read_plain_n4_painted_path()
+        self._plain_n4_background_skip_count = 0
+        self._plain_n4_background_skip_error: str | None = None
 
     def set_session_output_callback(
         self,
@@ -364,11 +403,13 @@ class StreamDockN4ProPersistentAnimator:
             )
 
             background_result: object | None = None
+            background_revision_changed = False
             initial_background_revision = self._read_background_revision()
             if initial_background_revision is not None:
                 revision, provider_image = initial_background_revision
                 if provider_image is not None:
                     background_image = provider_image
+                background_revision_changed = revision != self._last_background_revision
                 self._last_background_revision = revision
             initial_key_image_revision = self._read_key_image_revision()
             if initial_key_image_revision is not None:
@@ -409,29 +450,87 @@ class StreamDockN4ProPersistentAnimator:
             key_count = len(set(normalized_frames) | set(normalized_key_images))
             after_open_init = self._monotonic()
             after_background = after_open_init
-            if background_image is not None:
+            # 普通 N4 每次会话只可靠接受一次整屏 background；后续 revision 变化交给
+            # 限速的热更新路径处理，避免这里失败后关闭会话造成整屏闪烁。
+            should_write_background = background_image is not None and (
+                not _is_plain_n4_device(device)
+                or (
+                    device is not previous_device
+                    and not _plain_n4_connection_already_painted(
+                        device,
+                        self._plain_n4_painted_path,
+                    )
+                )
+            )
+            if should_write_background:
                 background_path = _save_temp_jpeg(background_image, temp_dir=self._temp_dir)
                 temp_paths.append(background_path)
-                background_result = device.set_frame_background(str(background_path))
+                background_result = _set_background_image(device, str(background_path))
                 after_background = self._monotonic()
                 timing["background"] = _elapsed_seconds(
                     after_open_init,
                     after_background,
                 )
                 if streamdock_sdk_result_failed(background_result):
-                    self.close()
-                    return StreamDockN4ProAnimationResult(
-                        ok=False,
-                        device_type=self._device_type,
-                        path=self._path,
-                        background_result=str(background_result),
-                        error=_sdk_failure_message(
-                            "set_frame_background failed",
+                    if _is_plain_n4_device(device):
+                        # 新会话也可能拒绝整屏写入；普通 N4 不因此丢弃整个会话，
+                        # 只记录诊断并继续写按键层，避免用户看到闪屏。
+                        self._plain_n4_background_skip_count += 1
+                        self._plain_n4_background_skip_error = _sdk_failure_message(
+                            "background write skipped",
                             background_result,
-                        ),
-                    )
+                        )
+                        if initial_background_revision is not None:
+                            self._last_background_revision = initial_background_revision[0]
+                        background_result = None
+                    else:
+                        self.close()
+                        return StreamDockN4ProAnimationResult(
+                            ok=False,
+                            device_type=self._device_type,
+                            path=self._path,
+                            background_result=str(background_result),
+                            error=_sdk_failure_message(
+                                "background write failed",
+                                background_result,
+                            ),
+                        )
+                # 普通 N4 的 legacy touchscreen/background 写入会覆盖按键层。
+                # 背景 revision 变化时，即使静态 key revision 没变，也要完整恢复静态键图。
+                self._last_background_digest = _image_digest(background_image)
+                if _is_plain_n4_device(device):
+                    # 记住这条 USB 连接已经画过触屏；daemon 重启但未拔插时不得再写第二次，
+                    # 否则设备会拒绝并破坏 framebuffer，留下残缺画面。
+                    self._plain_n4_painted_path = self._path
+                    _remember_plain_n4_painted_path(self._path)
+                if _is_plain_n4_device(device) and initial_key_image_revision is not None:
+                    initial_key_images_to_write = dict(normalized_key_images)
+                    for key in animated_keys:
+                        initial_key_images_to_write.pop(key, None)
             else:
                 timing["background"] = 0.0
+                if (
+                    _is_plain_n4_device(device)
+                    and background_image is not None
+                    and self._last_background_digest is not None
+                    and _image_digest(background_image) != self._last_background_digest
+                ):
+                    # 面板内容变了，但普通 N4 在同一 USB 连接周期内不能再写整屏背景；
+                    # 记录诊断而不是重建会话（重建不会重绘，还可能把触屏留在黑屏）。
+                    self._plain_n4_background_skip_count += 1
+                    self._plain_n4_background_skip_error = (
+                        "panel update skipped: N4 accepts one background per "
+                        "USB connection"
+                    )
+
+            # 普通 N4 的 `init()` 会在写入之后异步清空按键层：只写一次的静态键图会永久消失。
+            # 因此普通 N4 每一轮 `play` 都重发全部静态键图（动画键交给帧循环），
+            # 不能沿用 N4 Pro 的"对象没变就跳过"差异策略。
+            if _is_plain_n4_device(device):
+                initial_key_images_to_write = dict(normalized_key_images)
+                for key in animated_keys:
+                    initial_key_images_to_write.pop(key, None)
+                self._last_static_key_refresh_monotonic = after_background
 
             if initial_key_images_to_write:
                 static_started_at = self._monotonic()
@@ -484,6 +583,8 @@ class StreamDockN4ProPersistentAnimator:
                 or self._key_image_update_provider is not None
             ):
                 for frame_index in range(frame_budget):
+                    if self._plain_n4_session_removed():
+                        return self._disconnect_plain_n4()
                     background_update_started_at = self._monotonic()
                     background_updated, updated_background_result, background_update_error = (
                         self._write_pending_background_update(device, temp_paths=temp_paths)
@@ -509,13 +610,24 @@ class StreamDockN4ProPersistentAnimator:
                         background_hot_updates += 1
                         background_hot_update_seconds += background_update_elapsed
                     key_update_started_at = self._monotonic()
+                    plain_n4_full_refresh_due = (
+                        _is_plain_n4_device(device)
+                        and self._plain_n4_static_refresh_due(key_update_started_at)
+                    )
                     key_updated, updated_key_count, key_update_error = (
                         self._write_pending_key_image_update(
                             device,
                             temp_paths=temp_paths,
                             animated_keys=animated_keys,
+                            force_full=(
+                                background_updated
+                                or plain_n4_full_refresh_due
+                            )
+                            and _is_plain_n4_device(device),
                         )
                     )
+                    if plain_n4_full_refresh_due and key_update_error is None:
+                        self._last_static_key_refresh_monotonic = key_update_started_at
                     key_update_elapsed = _elapsed_seconds(
                         key_update_started_at,
                         self._monotonic(),
@@ -611,8 +723,20 @@ class StreamDockN4ProPersistentAnimator:
             timing["key_hot_updates"] = float(key_hot_updates)
             timing["key_hot_update"] = key_hot_update_seconds
             timing["key_hot_keys"] = float(key_hot_keys)
+            timing["background_skipped_updates"] = float(
+                self._plain_n4_background_skip_count
+            )
             timing["close"] = 0.0
             timing["total"] = _elapsed_seconds(started_at, self._monotonic())
+            if self._plain_n4_background_skip_error is not None:
+                session_output_error = "; ".join(
+                    part
+                    for part in (
+                        session_output_error,
+                        self._plain_n4_background_skip_error,
+                    )
+                    if part
+                )
             return StreamDockN4ProAnimationResult(
                 ok=True,
                 device_type=self._device_type,
@@ -652,6 +776,10 @@ class StreamDockN4ProPersistentAnimator:
         self._last_background_update_monotonic = None
         self._last_key_image_revision = None
         self._last_key_images = {}
+        self._last_static_key_refresh_monotonic = None
+        self._last_background_digest = None
+        self._plain_n4_background_skip_count = 0
+        self._plain_n4_background_skip_error = None
         self._animation_overwritten_keys.clear()
         self._background_update_event.clear()
         if device is None:
@@ -731,7 +859,7 @@ class StreamDockN4ProPersistentAnimator:
         返回：第一个值表示是否实际写入；未变化时为 `(False, None, None)`；成功时保留 SDK
         返回值（即使成功值是 None）；provider/SDK 异常返回错误文本。
         错误处理：provider 无图或读取异常保持当前背景；SDK 写入失败返回错误供调用方关闭会话并记录。
-        副作用：revision 变化时调用一次 `set_frame_background`，不创建第二个 HID 会话。
+        副作用：revision 变化时调用一次设备背景 API，不创建第二个 HID 会话。
         """
 
         pending = self._read_background_revision()
@@ -739,6 +867,19 @@ class StreamDockN4ProPersistentAnimator:
             return False, None, None
         revision, image = pending
         if revision == self._last_background_revision or image is None:
+            return False, None, None
+        digest = _image_digest(image)
+        if _is_plain_n4_device(device):
+            self._last_background_revision = revision
+            if digest == self._last_background_digest:
+                return False, None, None
+            # 真机确认普通 N4 在同一个 USB 连接周期内只接受一次整屏 background：
+            # 第二次起返回 83886849，且 close/open 重建或 notify 断开都不会重绘，只有
+            # 物理拔插才会恢复。因此这里不再尝试更新触屏，只记录诊断。
+            self._plain_n4_background_skip_count += 1
+            self._plain_n4_background_skip_error = (
+                "panel update skipped: N4 accepts one background per USB connection"
+            )
             return False, None, None
         last_update = self._last_background_update_monotonic
         if (
@@ -749,18 +890,33 @@ class StreamDockN4ProPersistentAnimator:
         try:
             background_path = _save_temp_jpeg(image, temp_dir=self._temp_dir)
             temp_paths.append(background_path)
-            result = device.set_frame_background(str(background_path))
+            result = _set_background_image(device, str(background_path))
         except Exception as exc:
-            return False, None, f"set_frame_background update failed: {type(exc).__name__}: {exc}"
+            return False, None, f"background update failed: {type(exc).__name__}: {exc}"
         if streamdock_sdk_result_failed(result):
             return (
                 False,
                 result,
-                _sdk_failure_message("set_frame_background update failed", result),
+                _sdk_failure_message("background update failed", result),
             )
         self._last_background_revision = revision
         self._last_background_update_monotonic = self._monotonic()
+        self._last_background_digest = digest
         return True, result, None
+
+    def _plain_n4_static_refresh_due(self, now: float) -> bool:
+        """判断普通 N4 是否到了下一次全量重发静态键图的时间。
+
+        入参：`now` 是当前 monotonic 时间戳。
+        返回：距上次全量重发超过 `_PLAIN_N4_STATIC_KEY_REFRESH_SECONDS`（或从未重发）时返回 True。
+        错误处理：无；不访问设备。
+        副作用：无；只读取实例字段。
+        """
+
+        last = self._last_static_key_refresh_monotonic
+        if last is None:
+            return True
+        return (now - last) >= _PLAIN_N4_STATIC_KEY_REFRESH_SECONDS
 
     def _write_pending_key_image_update(
         self,
@@ -768,11 +924,13 @@ class StreamDockN4ProPersistentAnimator:
         *,
         temp_paths: list[Path],
         animated_keys: set[int],
+        force_full: bool = False,
     ) -> tuple[bool, int, str | None]:
         """在活跃帧循环内下发 revision 已变化的静态键图。
 
         入参：`device` 是当前已 open/init 的 N4 Pro；`temp_paths` 收集本轮 PNG 以便统一清理；
-        `animated_keys` 是本轮仍由 agent 动画帧占用的键，静态更新必须延迟到下一轮释放后。
+        `animated_keys` 是本轮仍由 agent 动画帧占用的键，静态更新必须延迟到下一轮释放后；
+        `force_full` 表示背景写入已经覆盖按键层，需要恢复全部静态键图。
         返回：依次为是否写入、写入键数和可选错误文本；没有新 revision 时返回 `(False, 0, None)`。
         错误处理：provider 缺失或异常降级为无更新；非法键或 SDK 写入失败返回错误，调用方关闭会话。
         副作用：revision 变化时只比较并调用本次完整映射中发生变化的键的 `set_key_image`，由同一帧
@@ -784,7 +942,8 @@ class StreamDockN4ProPersistentAnimator:
             return False, 0, None
         revision, key_images = pending
         if (
-            revision == self._last_key_image_revision
+            not force_full
+            and revision == self._last_key_image_revision
             and not self._animation_overwritten_keys
         ):
             return False, 0, None
@@ -795,9 +954,13 @@ class StreamDockN4ProPersistentAnimator:
         source_error = _key_image_sources_error(normalized_images)
         if source_error is not None:
             return False, 0, f"key image update failed: {source_error}"
-        changed_images = _changed_key_image_sources(
-            previous=self._last_key_images,
-            current=normalized_images,
+        changed_images = (
+            dict(normalized_images)
+            if force_full
+            else _changed_key_image_sources(
+                previous=self._last_key_images,
+                current=normalized_images,
+            )
         )
         for key in self._animation_overwritten_keys:
             changed_images[key] = normalized_images.get(key, _REMOVED_KEY_IMAGE)
@@ -851,18 +1014,31 @@ class StreamDockN4ProPersistentAnimator:
     ) -> StreamDockN4ProDeviceLike | StreamDockN4ProAnimationResult:
         """返回当前枚举路径对应的已打开设备；必要时重连、open 并 init。
 
-        入参：`timing` 是本轮 timing 结果容器；`started_at` 是本轮开始 monotonic 时间。每轮会先
-        只读枚举 N4 Pro，并与当前持有会话的 SDK 路径比较。
+        入参：`timing` 是本轮 timing 结果容器；`started_at` 是本轮开始 monotonic 时间。N4 Pro
+        会按路径检查当前会话；普通 N4 在已有句柄可写时直接复用当前会话。
         返回：成功时返回 device；失败时返回 `ok=False` 的结果对象。
         错误处理：open false、设备消失和找不到设备转为错误结果；枚举/SDK 异常交给调用方捕获。
-        副作用：路径未变时复用当前会话；路径变化时先 `close(notify=False)` 释放失效 HID 句柄，再
-        open/init 新枚举的设备，并在 timing 中记录 `device_reconnected=1`。
+        副作用：旧句柄失效时先 `close(notify=False)`，再 open/init 新枚举的设备。
+        N4 使用 IOKit 查询已打开实例，避免因 SDK 可写标志波动反复初始化。
         """
 
-        active_manager = self._manager if self._manager is not None else _load_default_manager()
         had_opened_device = self._has_opened_device
+        if self._device is not None and _is_plain_n4_device(self._device):
+            # SDK can_write/写入返回码不能可靠识别拔插。保留仍然存在的已打开实例，
+            # IOKit 确认旧实例消失才关闭，无需根据枚举顺序或名字猜测。
+            if self._plain_n4_session_removed():
+                self._disconnect_plain_n4()
+            else:
+                timing["open_init"] = 0.0
+                timing["handshake"] = 0.0
+                timing["device_handshaken"] = 0.0
+                timing["device_handshake_count"] = float(self._device_handshake_count)
+                timing["device_reconnected"] = 0.0
+                timing["device_reconnect_count"] = float(self._device_reconnect_count)
+                return self._device
+        active_manager = self._manager if self._manager is not None else _load_default_manager()
         enumerated_devices = list(active_manager.enumerate())
-        device = _first_n4pro_device(enumerated_devices)
+        device = select_streamdock_device(enumerated_devices, model=self._target_model)
         for enumerated_device in enumerated_devices:
             if enumerated_device is device or enumerated_device is self._device:
                 continue
@@ -889,7 +1065,8 @@ class StreamDockN4ProPersistentAnimator:
                 )
             timing["device_reconnected"] = 1.0
         if device is None:
-            return StreamDockN4ProAnimationResult(ok=False, error="no N4 Pro device found")
+            name = "N4" if self._target_model == StreamDockModel.N4 else "N4 Pro"
+            return StreamDockN4ProAnimationResult(ok=False, error=f"no {name} device found")
         self._device_type = type(device).__name__
         self._path = _safe_path(device)
         handshake_started_at = self._monotonic()
@@ -957,6 +1134,27 @@ class StreamDockN4ProPersistentAnimator:
         timing["device_reconnect_count"] = float(self._device_reconnect_count)
         return device
 
+    def _plain_n4_session_removed(self) -> bool:
+        """仅当已打开的 N4 HID 实例确认消失时返回 True。"""
+
+        return (
+            self._device is not None
+            and _is_plain_n4_device(self._device)
+            and self._path is not None
+            and self._read_session_presence is not None
+            and self._read_session_presence(self._path) is False
+        )
+
+    def _disconnect_plain_n4(self) -> StreamDockN4ProAnimationResult:
+        """关闭已拔出的 N4 会话，保留脱机诊断且不发送断开命令。"""
+
+        result = StreamDockN4ProAnimationResult(
+            ok=False, device_type=self._device_type, path=self._path,
+            error="N4 disappeared while persistent renderer was active",
+        )
+        self.close()
+        return result
+
     def _register_input_callback(self, device: StreamDockN4ProDeviceLike) -> None:
         """把可选 input callback 注册到 N4 Pro SDK 回调入口。
 
@@ -968,6 +1166,8 @@ class StreamDockN4ProPersistentAnimator:
 
         if self._input_callback is None:
             return
+        if _is_plain_n4_device(device):
+            install_n4_input_decoder(device)
         key_setter = getattr(device, "set_key_callback", None)
         if callable(key_setter):
             key_setter(self._input_callback)
@@ -987,7 +1187,7 @@ def render_images_to_n4pro(
 ) -> StreamDockN4ProRenderResult:
     """在同一次 N4 Pro 设备会话里写背景层和按键图。
 
-    入参：`background_image` 是可选 800x480 背景图，写入 `set_frame_background`；`key_images`
+    入参：`background_image` 是可选 800x480 背景图，写入设备背景 API；`key_images`
     是逻辑 key 到 Pillow 图像的映射，key 必须在 1-15；`manager` 可注入 fake 或官方
     DeviceManager；`temp_dir` 是临时文件目录，测试可传入 pytest tmp_path。
     返回：`StreamDockN4ProRenderResult`，成功时包含背景和各 key 的 SDK 返回值。
@@ -1011,7 +1211,7 @@ def render_images_to_n4pro(
         )
 
     active_manager = manager if manager is not None else _load_default_manager()
-    device = _first_n4pro_device(active_manager.enumerate())
+    device = select_streamdock_device(active_manager.enumerate())
     if device is None:
         return StreamDockN4ProRenderResult(
             ok=False,
@@ -1038,7 +1238,7 @@ def render_images_to_n4pro(
         if background_image is not None:
             background_path = _save_temp_jpeg(background_image, temp_dir=temp_dir)
             temp_paths.append(background_path)
-            background_result = device.set_frame_background(str(background_path))
+            background_result = _set_background_image(device, str(background_path))
             if streamdock_sdk_result_failed(background_result):
                 return StreamDockN4ProRenderResult(
                     ok=False,
@@ -1046,7 +1246,7 @@ def render_images_to_n4pro(
                     path=path,
                     background_result=str(background_result),
                     error=_sdk_failure_message(
-                        "set_frame_background failed",
+                        "background write failed",
                         background_result,
                     ),
                 )
@@ -1129,7 +1329,7 @@ def animate_key_images_on_n4pro(
     错误处理：非法 key、空帧、时长/FPS 非正、找不到 N4 Pro、open false、SDK 返回非零结果或
     抛异常都会返回 `ok=False`；临时背景文件会尽力清理。
     副作用：无 manager 时懒加载官方 SDK 并枚举真实设备；成功选中 N4 Pro 后会 open/init、
-    可选写 frame background，然后按帧循环 set_key_image/refresh，最后 close(notify=False)。
+    可选写设备背景，然后按帧循环 set_key_image/refresh，最后 close(notify=False)。
     """
 
     if duration_seconds <= 0:
@@ -1155,7 +1355,7 @@ def animate_key_images_on_n4pro(
     key_count = len(set(normalized_frames) | set(normalized_key_images))
 
     active_manager = manager if manager is not None else _load_default_manager()
-    device = _first_n4pro_device(active_manager.enumerate())
+    device = select_streamdock_device(active_manager.enumerate())
     if device is None:
         return StreamDockN4ProAnimationResult(ok=False, error="no N4 Pro device found")
 
@@ -1187,7 +1387,7 @@ def animate_key_images_on_n4pro(
         if background_image is not None:
             background_path = _save_temp_jpeg(background_image, temp_dir=temp_dir)
             temp_paths.append(background_path)
-            background_result = device.set_frame_background(str(background_path))
+            background_result = _set_background_image(device, str(background_path))
             after_background = monotonic()
             timing["background"] = _elapsed_seconds(after_open_init, after_background)
             if streamdock_sdk_result_failed(background_result):
@@ -1197,7 +1397,7 @@ def animate_key_images_on_n4pro(
                     path=path,
                     background_result=str(background_result),
                     error=_sdk_failure_message(
-                        "set_frame_background failed",
+                        "background write failed",
                         background_result,
                     ),
                 )
@@ -1397,21 +1597,28 @@ def _validate_animation_inputs(
     return None
 
 
-def _first_n4pro_device(
-    devices: list[StreamDockN4ProDeviceLike],
-) -> StreamDockN4ProDeviceLike | None:
-    """从枚举结果里选择第一个 N4 Pro 设备。
+def _is_plain_n4_device(device: object) -> bool:
+    """按枚举时的 USB 标识识别标准版；未知对象返回 False，不访问硬件。"""
 
-    入参：`devices` 是 SDK manager 返回的 device 列表。
-    返回：类名包含 `N4Pro` 的首个设备；没有时返回 None。
-    错误处理：本函数不主动抛异常。
-    副作用：无；只读取内存对象类型名。
+    return identify_streamdock_device(device) == StreamDockModel.N4
+
+
+def _set_background_image(device: StreamDockN4ProDeviceLike, path: str) -> object:
+    """按设备能力选择 N4/N4 Pro 背景写入 API。
+
+    入参：`device` 是已经 open/init 的 N4 或 N4 Pro；`path` 是本地 JPEG 路径。
+    返回：底层 SDK 背景写入返回值。
+    错误处理：设备缺少两种背景 API 时抛出 AttributeError，交由渲染器转换为失败结果。
+    副作用：修改真实设备背景层；不会新建 HID 会话。
     """
 
-    for device in devices:
-        if "N4Pro" in type(device).__name__:
-            return device
-    return None
+    frame_background = getattr(device, "set_frame_background", None)
+    if callable(frame_background):
+        return frame_background(path)
+    touchscreen_background = getattr(device, "set_touchscreen_image", None)
+    if callable(touchscreen_background):
+        return touchscreen_background(path)
+    raise AttributeError("N4 device has no supported background write API")
 
 
 def _close_discarded_enumerated_device(device: StreamDockN4ProDeviceLike) -> None:
@@ -1508,6 +1715,85 @@ def _key_image_source_path(
     key_path = _save_temp_png(source, temp_dir=temp_dir)
     temp_paths.append(key_path)
     return key_path
+
+
+def _image_digest(image: Image.Image) -> bytes:
+    """计算 Pillow 图像的像素级摘要，用于判断背景内容是否真的变化。
+
+    入参：`image` 是待下发或待比较的背景图。
+    返回：32 字节 SHA-256 摘要；像素完全相同则摘要相同。
+    错误处理：Pillow 读取像素失败时异常向上传播，由调用方按渲染失败处理。
+    副作用：无；只读取图像内存，不写文件、不访问设备。
+    """
+
+    return hashlib.sha256(image.tobytes()).digest()
+
+
+_PLAIN_N4_PAINTED_STATE_PATH = (
+    Path.home() / "Library/Application Support/AgentDeck/n4-touchscreen-painted.json"
+)
+"""记录最近一次成功绘制触屏时使用的 HID path。
+
+普通 N4 在一条 USB 连接上只可靠接受一次 800x480 整屏 background。daemon 重启但未拔插时
+必须跳过第二次写入，否则设备拒绝写入并留下残缺画面。
+"""
+
+
+def _read_plain_n4_painted_path() -> str | None:
+    """读取最近一次成功绘制触屏的 HID path。
+
+    入参：无；读取 `_PLAIN_N4_PAINTED_STATE_PATH`。
+    返回：已记录的 path；文件缺失、损坏或内容非法时返回 None。
+    错误处理：所有读取/解析异常都被吞掉，视为"没有记录"。
+    副作用：只读取用户目录下的一个小 JSON 文件。
+    """
+
+    try:
+        payload = json.loads(_PLAIN_N4_PAINTED_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    value = payload.get("hid_path") if isinstance(payload, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _plain_n4_connection_already_painted(
+    device: object,
+    painted_path: str | None,
+) -> bool:
+    """判断当前 USB 连接是否已经绘制过触屏。
+
+    入参：`device` 是 SDK 设备或测试 fake；`painted_path` 是持久化的最近绘制 path。
+    返回：真实 HID path（`DevSrvsID:` 前缀）且与记录一致时返回 True；fake 路径恒为 False。
+    错误处理：读不到 path 时返回 False。
+    副作用：无；只比较字符串。
+    """
+
+    path = _safe_path(device)
+    if not path or not path.startswith("DevSrvsID:"):
+        # 测试 fake 使用 "n4-path" 之类路径，不应受跨进程持久化标记影响。
+        return False
+    return path == painted_path
+
+
+def _remember_plain_n4_painted_path(hid_path: str | None) -> None:
+    """持久化最近一次成功绘制触屏的 HID path。
+
+    入参：`hid_path` 是当前连接的设备 path；为空时直接返回。
+    返回：无返回值。
+    错误处理：写入失败被吞掉，不影响真实渲染。
+    副作用：覆盖写入一个只含 `hid_path` 的 JSON 文件。
+    """
+
+    if not hid_path or not hid_path.startswith("DevSrvsID:"):
+        return
+    try:
+        _PLAIN_N4_PAINTED_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _PLAIN_N4_PAINTED_STATE_PATH.write_text(
+            json.dumps({"hid_path": hid_path}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        return
 
 
 def _save_temp_jpeg(image: Image.Image, *, temp_dir: Path | None) -> Path:

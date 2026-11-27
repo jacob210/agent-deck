@@ -42,7 +42,7 @@ require_tmux() {
 }
 
 tmux_session_exists() {
-  tmux has-session -t "${SESSION_NAME}" 2>/dev/null
+  tmux has-session -t "=${SESSION_NAME}" 2>/dev/null
 }
 
 listener_pid() {

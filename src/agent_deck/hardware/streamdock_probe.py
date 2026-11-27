@@ -15,6 +15,11 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+
+from agent_deck.hardware.streamdock_devices import (
+    StreamDockModel,
+    identify_streamdock_device,
+)
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict
@@ -177,6 +182,31 @@ def _resolve_sdk_src_path(configured_path: str) -> Path:
     raise RuntimeError(
         f"{_SDK_PATH_ENV} must point to Python-SDK or Python-SDK/src: {base_path}"
     )
+
+
+def discover_streamdock_models(
+    manager: StreamDockManagerLike | None = None,
+) -> frozenset[StreamDockModel]:
+    """返回当前已知型号集合，不打开、初始化或写入 HID 设备。
+
+    可注入 SDK manager；枚举失败会抛出，以便调用方区分离线与 SDK 不可用。
+    """
+
+    active_manager = manager if manager is not None else _load_default_manager()
+    devices = active_manager.enumerate()
+    try:
+        return frozenset(
+            model for device in devices
+            if (model := identify_streamdock_device(device)) is not None
+        )
+    finally:
+        for device in devices:
+            # 官方 SDK 枚举对象可能已创建后台资源，但从未打开 HID。
+            # 不对缺少 notify 参数的 SDK 调用默认 close，避免其发送断开通知。
+            try:
+                device.close(notify=False)  # type: ignore[call-arg]
+            except Exception:
+                pass
 
 
 def probe_streamdock_devices(

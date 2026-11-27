@@ -51,10 +51,12 @@ def resolve_n4pro_rotary_layout_path(path: Path | None = None) -> Path:
     return _USER_ROTARY_LAYOUT_PATH
 
 
-def load_n4pro_rotary_layout(path: Path) -> N4ProRotaryLayout | None:
+def load_n4pro_rotary_layout(
+    path: Path, *, device_profile: str = _DEVICE_PROFILE,
+) -> N4ProRotaryLayout | None:
     """从版本化 JSON envelope 读取一个完整 N4 Pro rotary layout。
 
-    入参：`path` 是 envelope JSON 路径。
+    入参：`path` 是 envelope JSON 路径；`device_profile` 为预期型号。
     返回：文件不存在时返回 None；有效文件时返回不可变 layout。
     错误处理：文件读取、JSON、device profile 或 Pydantic layout 校验错误都会抛
     `RotaryLayoutStoreError`。
@@ -73,7 +75,7 @@ def load_n4pro_rotary_layout(path: Path) -> N4ProRotaryLayout | None:
         ) from exc
     if not isinstance(data, dict):
         raise RotaryLayoutStoreError(f"rotary layout 文件 {path} 顶层必须是 object")
-    if data.get("device_profile") != _DEVICE_PROFILE:
+    if data.get("device_profile") != device_profile:
         raise RotaryLayoutStoreError(
             f"rotary layout 文件 {path} 的 device_profile 不支持: "
             f"{data.get('device_profile')!r}"
@@ -87,16 +89,18 @@ def load_n4pro_rotary_layout(path: Path) -> N4ProRotaryLayout | None:
         raise RotaryLayoutStoreError(f"rotary layout 文件 {path} 校验失败: {exc}") from exc
 
 
-def save_n4pro_rotary_layout(layout: N4ProRotaryLayout, path: Path) -> None:
+def save_n4pro_rotary_layout(
+    layout: N4ProRotaryLayout, path: Path, *, device_profile: str = _DEVICE_PROFILE,
+) -> None:
     """把完整 N4 Pro rotary layout 原子写入目标 JSON 文件。
 
-    入参：`layout` 是已校验 layout；`path` 是要写入的用户级或测试文件路径。
+    入参：`layout` 是已校验 layout；`path` 是目标路径；`device_profile` 为写入的型号。
     返回：无显式返回值。
     错误处理：目录创建、临时写入或 replace 失败时抛 `RotaryLayoutStoreError`。
     副作用：创建父目录，写入同目录临时文件，并用原子 replace 更新目标。
     """
 
-    envelope = _build_store_envelope(layout)
+    envelope = _build_store_envelope(layout, device_profile=device_profile)
     temp_path = path.with_name(f"{path.name}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,10 +113,12 @@ def save_n4pro_rotary_layout(layout: N4ProRotaryLayout, path: Path) -> None:
         raise RotaryLayoutStoreError(f"无法写入 rotary layout 文件 {path}: {exc}") from exc
 
 
-def _build_store_envelope(layout: N4ProRotaryLayout) -> dict[str, Any]:
+def _build_store_envelope(
+    layout: N4ProRotaryLayout, *, device_profile: str,
+) -> dict[str, Any]:
     """构造稳定版本和 profile 标识包裹的磁盘 JSON 数据。
 
-    入参：`layout` 是待持久化的不可变 N4 Pro rotary layout。
+    入参：`layout` 是待保存布局；`device_profile` 为写入的型号。
     返回：可直接 JSON 序列化的 envelope dict。
     错误处理：无。
     副作用：无。
@@ -120,6 +126,6 @@ def _build_store_envelope(layout: N4ProRotaryLayout) -> dict[str, Any]:
 
     return {
         "version": _STORE_VERSION,
-        "device_profile": _DEVICE_PROFILE,
+        "device_profile": device_profile,
         "layout": layout.model_dump(mode="json"),
     }

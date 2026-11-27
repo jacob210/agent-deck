@@ -72,6 +72,30 @@ def test_n4pro_profile_expresses_rich_touch_rotary_capabilities() -> None:
     assert profile.supports_action(SafeActionLevel.INPUT) is False
 
 
+@pytest.mark.parametrize(
+    ("profile_id", "usb_id", "wire_slots", "encoding"),
+    [
+        ("mirabox.n4", (0x6602, 0x1001), (1, 2, 3, 4), "JPEG"),
+        ("mirabox.n4pro", (0x5548, 0x1008), (1, 2, 3, 4, 5), "PNG"),
+    ],
+)
+def test_n4_family_physical_layout(profile_id, usb_id, wire_slots, encoding):
+    """验证型号共享主键网格，同时保留各自的 USB 身份、次显示和原生格式。"""
+
+    profile = get_device_profile(profile_id)
+    layout = profile.physical_layout
+    assert layout is not None
+    assert usb_id in layout.device_usb_ids
+    assert (layout.main.columns, layout.main.rows) == (5, 2)
+    assert layout.main.wire_image_slots == (11, 12, 13, 14, 15, 6, 7, 8, 9, 10)
+    assert layout.main.native_size == (112, 112)
+    assert layout.secondary.wire_image_slots == wire_slots
+    assert layout.secondary.first_logical_key == 11
+    assert layout.secondary.native_size == (176, 112)
+    assert layout.main.encoding == layout.secondary.encoding == encoding
+    assert layout.main.rotation_degrees == layout.secondary.rotation_degrees == 180
+
+
 def test_key_grid_profile_does_not_allow_decide_or_input_by_default() -> None:
     """验证 key-grid profile 只开放低风险动作等级。
 
@@ -130,7 +154,7 @@ def test_n4_profile_is_marked_unverified_despite_official_richer_claims() -> Non
 
     入参：无；测试内读取 `mirabox.n4`。
     返回：无返回值；断言通过代表 N4 暂不按 N4 Pro 能力处理，并记录待验证限制。
-    错误处理：若 profile 误开启触点/旋钮或缺少限制说明，由 pytest 报告。
+    错误处理：若 profile 误开启触点、灯光或缺少已确认旋钮，由 pytest 报告。
     副作用：仅创建和读取内存模型。
     """
 
@@ -140,8 +164,14 @@ def test_n4_profile_is_marked_unverified_despite_official_richer_claims() -> Non
     assert profile.key_count == 14
     assert profile.background is not None
     assert profile.background.size == (800, 480)
-    assert profile.touch is None
-    assert profile.rotary is None
+    assert profile.touch is not None and profile.touch.tap_regions == 4
+    assert not profile.touch.has_touch_points and not profile.touch.has_swipe
+    assert profile.rotary is not None
+    assert len(profile.rotary.controls) == 4
+    assert all(control.supports_rotate and control.supports_press for control in profile.rotary.controls)
+    assert profile.display_brightness is not None
+    assert profile.display_brightness.supports_set is True
+    assert profile.light is None
     assert profile.supports_action(SafeActionLevel.DECIDE) is False
     assert any("unverified" in item.lower() for item in profile.known_limitations)
 

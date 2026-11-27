@@ -1,9 +1,9 @@
-"""真实 StreamDock N4 Pro 触屏图片下发适配器。
+"""真实 StreamDock N4/N4 Pro 触屏图片下发适配器。
 
 本模块把已经渲染好的 Pillow 图像保存为临时 JPEG，并通过官方 StreamDock Python SDK
-下发到 N4 Pro 的 frame background。它不生成 quota 内容、不维护 daemon 状态、不监听按键、
+下发到 N4/N4 Pro 的背景层。它不生成 quota 内容、不维护 daemon 状态、不监听按键、
 不修改 Codex 配置；真实副作用仅在调用下发函数时发生：枚举 HID 设备、打开并初始化
-N4 Pro、设置触屏背景图、刷新并关闭设备。N4 Pro 上优先使用 `set_frame_background`，
+N4/N4 Pro、设置触屏背景图、刷新并关闭设备。N4 Pro 上优先使用 `set_frame_background`，
 因为实测 `set_touchscreen_image` 的 dual-device 背景层会压住或清掉按键图层。
 
 注意：官方 SDK 的 `init()` 会唤醒屏幕、设置亮度、清空图标并刷新设备。本模块只能在
@@ -19,14 +19,25 @@ from typing import Any, Literal, Protocol
 from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
+from agent_deck.hardware.streamdock_devices import (
+    StreamDockModel,
+    select_streamdock_device,
+)
+from agent_deck.hardware.streamdock_n4pro import (
+    _plain_n4_connection_already_painted,
+    _read_plain_n4_painted_path,
+    _remember_plain_n4_painted_path,
+    streamdock_sdk_result_failed,
+)
 from agent_deck.hardware.streamdock_probe import _prepend_sdk_path_from_env
 
 
 class StreamDockTouchscreenDeviceLike(Protocol):
-    """N4 Pro 触屏下发所需的官方 SDK device 最小协议。
+    """N4/N4 Pro 触屏下发所需的官方 SDK device 最小协议。
 
     入参：协议类本身不接收运行时参数。
-    返回：实现对象需提供 open/init/set_frame_background/set_touchscreen_image/refresh/close/getPath。
+    返回：实现对象需提供 open/init/set_touchscreen_image/refresh/close/getPath，并可选提供
+    `set_frame_background`。
     错误处理：协议不捕获异常；调用方负责把真实 SDK 异常转换为结果对象。
     副作用：协议声明无副作用；真实实现会访问和修改硬件显示。
     """
@@ -96,7 +107,7 @@ class StreamDockTouchscreenDeviceLike(Protocol):
 
 
 class StreamDockTouchscreenManagerLike(Protocol):
-    """N4 Pro 触屏下发所需的官方 SDK manager 最小协议。
+    """N4/N4 Pro 触屏下发所需的官方 SDK manager 最小协议。
 
     入参：协议类本身不接收运行时参数。
     返回：实现对象需提供 `enumerate()`。
@@ -165,11 +176,12 @@ def render_dual_device_touchscreen_image_to_n4pro(
     *,
     manager: StreamDockTouchscreenManagerLike | None = None,
     temp_dir: Path | None = None,
+    allow_plain_n4: bool = False,
 ) -> StreamDockTouchscreenRenderResult:
     """把一张 800x480 背景图下发到 N4 Pro 的 dual-device 可见触屏层。
 
     入参：`image` 是调用方已经渲染好的 RGB/RGBA Pillow 图像；`manager` 和 `temp_dir`
-    语义同 `render_touchscreen_image_to_n4pro`。
+    语义同 `render_touchscreen_image_to_n4pro`；`allow_plain_n4=True` 仅选择标准版 N4，默认仅选择 N4 Pro。
     返回：`StreamDockTouchscreenRenderResult`，成功时 `background_api` 为 `set_touchscreen_image`。
     错误处理：同默认 sink；失败会返回 `ok=False` 结果。
     副作用：真实设备上会调用官方 SDK `set_touchscreen_image`，用于覆盖退出后残留的
@@ -181,6 +193,7 @@ def render_dual_device_touchscreen_image_to_n4pro(
         manager=manager,
         temp_dir=temp_dir,
         background_api="dual",
+        allow_plain_n4=allow_plain_n4,
     )
 
 
@@ -190,27 +203,34 @@ def _render_touchscreen_image_to_n4pro(
     manager: StreamDockTouchscreenManagerLike | None,
     temp_dir: Path | None,
     background_api: Literal["frame", "dual"],
+    allow_plain_n4: bool = False,
 ) -> StreamDockTouchscreenRenderResult:
     """按指定 N4 Pro 背景 API 下发触屏图像。
 
     入参：`image` 是待下发图像；`manager` 可注入 fake 或官方 DeviceManager；`temp_dir`
     是临时 JPEG 目录；`background_api` 为 `frame` 时优先写 frame background，为 `dual`
-    时明确写 dual-device touchscreen layer。
+    时明确写 dual-device touchscreen layer；`allow_plain_n4` 为 True 时仅选标准版 N4，否则仅选 N4 Pro。
     返回：`StreamDockTouchscreenRenderResult`。
     错误处理：同公开 wrapper。
     副作用：可能访问真实 N4 Pro 并修改对应背景层。
     """
 
     active_manager = manager if manager is not None else _load_default_manager()
-    device = _first_n4pro_device(active_manager.enumerate())
+    model = StreamDockModel.N4 if allow_plain_n4 else StreamDockModel.N4_PRO
+    device = select_streamdock_device(active_manager.enumerate(), model=model)
     if device is None:
-        return StreamDockTouchscreenRenderResult(
-            ok=False,
-            error="no N4 Pro device found",
-        )
+        name = "N4" if model == StreamDockModel.N4 else "N4 Pro"
+        return StreamDockTouchscreenRenderResult(ok=False, error=f"no {name} device found")
 
     device_type = type(device).__name__
     path = _safe_path(device)
+    if model == StreamDockModel.N4 and _plain_n4_connection_already_painted(
+        device, _read_plain_n4_painted_path(),
+    ):
+        return StreamDockTouchscreenRenderResult(
+            ok=False, device_type=device_type, path=path,
+            error="N4 background already written on this USB connection",
+        )
     opened = False
     try:
         open_result = device.open()
@@ -225,6 +245,8 @@ def _render_touchscreen_image_to_n4pro(
         device.init()
         image_path = _save_temp_jpeg(image, temp_dir=temp_dir)
         try:
+            if model == StreamDockModel.N4:
+                _remember_plain_n4_painted_path(path)
             sdk_api, sdk_result = _set_background_image(
                 device,
                 str(image_path),
@@ -232,16 +254,22 @@ def _render_touchscreen_image_to_n4pro(
             )
         finally:
             image_path.unlink(missing_ok=True)
-        if sdk_result == -1:
+        if streamdock_sdk_result_failed(sdk_result):
             return StreamDockTouchscreenRenderResult(
                 ok=False,
                 device_type=device_type,
                 path=path,
                 background_api=sdk_api,
                 sdk_result=str(sdk_result),
-                error=f"{sdk_api} failed: SDK returned -1",
+                error=f"{sdk_api} failed: SDK returned {sdk_result}",
             )
-        device.refresh()
+        refresh_result = device.refresh()
+        if streamdock_sdk_result_failed(refresh_result):
+            return StreamDockTouchscreenRenderResult(
+                ok=False, device_type=device_type, path=path,
+                background_api=sdk_api, sdk_result=str(sdk_result),
+                error=f"refresh failed: SDK returned {refresh_result}",
+            )
         return StreamDockTouchscreenRenderResult(
             ok=True,
             device_type=device_type,
@@ -301,23 +329,6 @@ def _load_default_manager() -> StreamDockTouchscreenManagerLike:
     from StreamDock.DeviceManager import DeviceManager
 
     return DeviceManager()
-
-
-def _first_n4pro_device(
-    devices: list[StreamDockTouchscreenDeviceLike],
-) -> StreamDockTouchscreenDeviceLike | None:
-    """从枚举结果里选择第一个 N4 Pro 设备。
-
-    入参：`devices` 是 SDK manager 返回的 device 列表。
-    返回：类名包含 `N4Pro` 的首个设备；没有时返回 None。
-    错误处理：本函数不主动抛异常。
-    副作用：无；只读取内存对象类型名。
-    """
-
-    for device in devices:
-        if "N4Pro" in type(device).__name__:
-            return device
-    return None
 
 
 def _save_temp_jpeg(image: Image.Image, *, temp_dir: Path | None) -> Path:

@@ -14,6 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from agent_deck.adapters.codex_tokens import (
+    DEFAULT_CCUSAGE_CODEX_DAILY_COMMAND,
     CodexTokenUsageCache,
     CodexTokenUsageSnapshot,
     CodexTokenPeriod,
@@ -130,11 +131,12 @@ def test_read_codex_token_usage_uses_ccusage_json_command_with_injected_runner()
         reference_date=date(2026, 6, 22),
         runner=fake_runner,
         timeout_seconds=4.5,
+        command=DEFAULT_CCUSAGE_CODEX_DAILY_COMMAND,
     )
 
     assert calls == [
         (
-            ("bunx", "ccusage", "codex", "daily", "--compact", "--json"),
+            DEFAULT_CCUSAGE_CODEX_DAILY_COMMAND,
             4.5,
         )
     ]

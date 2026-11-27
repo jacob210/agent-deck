@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import select
+import shutil
 import subprocess
 import time
 from datetime import datetime
@@ -34,6 +35,31 @@ DEFAULT_CODEX_APP_SERVER_COMMAND: Final[tuple[str, ...]] = (
     "never",
     "app-server",
 )
+
+_CODEX_CLI_CANDIDATES: Final[tuple[str, ...]] = (
+    "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+    "/Applications/Codex.app/Contents/MacOS/codex",
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+)
+
+
+def resolve_codex_app_server_command() -> tuple[str, ...]:
+    """解析可用于启动 Codex app-server 的完整命令。
+
+    入参：无；按 `PATH` 和 Codex Desktop App 的常见内置路径依次探测。
+    返回：可执行文件路径加 `-s read-only -a never app-server` 参数；全部探测失败时返回
+    原始 `codex` 命令，让调用方得到原有的 FileNotFoundError 语义。
+    错误处理：只做文件存在性检查，不启动进程、不读取 Codex 配置。
+    副作用：只读文件系统元数据。
+    """
+
+    executable = shutil.which("codex")
+    if executable:
+        return (executable, *DEFAULT_CODEX_APP_SERVER_COMMAND[1:])
+    for candidate in _CODEX_CLI_CANDIDATES:
+        if Path(candidate).is_file():
+            return (candidate, *DEFAULT_CODEX_APP_SERVER_COMMAND[1:])
+    return DEFAULT_CODEX_APP_SERVER_COMMAND
 
 class CodexQuotaWindow(BaseModel):
     """Codex quota 的单个时间窗口。
@@ -272,7 +298,7 @@ def parse_rate_limits_response(
 
 def read_codex_quota(
     *,
-    command: tuple[str, ...] = DEFAULT_CODEX_APP_SERVER_COMMAND,
+    command: tuple[str, ...] | None = None,
     timeout_seconds: float = 10.0,
     timezone: ZoneInfo | None = None,
     client_name: str = "agent-deck",
@@ -280,17 +306,18 @@ def read_codex_quota(
 ) -> CodexQuotaSnapshot:
     """通过 Codex app-server 读取当前账号 quota。
 
-    入参：`command` 是 app-server 启动命令；`timeout_seconds` 是初始化和读取响应的总超时；
-    `timezone` 是重置时间展示时区；`client_name`/`client_version` 会写入 initialize
-    的 `clientInfo`。
+    入参：`command` 是 app-server 启动命令；为空时自动探测 `PATH` 或 Codex Desktop App
+    内置 CLI；`timeout_seconds` 是初始化和读取响应的总超时；`timezone` 是重置时间展示时区；
+    `client_name`/`client_version` 会写入 initialize 的 `clientInfo`。
     返回：`CodexQuotaSnapshot`。
     错误处理：Codex CLI 不存在、进程启动失败、超时、JSON 解析失败或 app-server 返回错误时
     抛出对应异常；调用方负责降级为 unknown 或向用户展示错误。
     副作用：启动短生命周期 Codex 子进程，向 stdin 写入两行 JSON-RPC，请求后终止进程。
     """
 
+    resolved_command = command or resolve_codex_app_server_command()
     process = subprocess.Popen(
-        list(command),
+        list(resolved_command),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

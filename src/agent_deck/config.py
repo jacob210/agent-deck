@@ -205,6 +205,20 @@ class CodexPetConfig(BaseModel):
     patrol_speed: CodexPetPatrolSpeed = CodexPetPatrolSpeed.MEDIUM
 
 
+class CodexAppStateConfig(BaseModel):
+    """配置从 Codex App 状态库扫描"活动 Agent"的时间窗口。
+
+    入参：``active_window_seconds`` 是 thread ``updated_at`` 距当前时间的最大秒数。
+    返回：frozen Pydantic model。
+    错误处理：窗口小于 60 秒由 Pydantic 拒绝。
+    副作用：模型自身不读取 Codex 状态库、不访问硬件。
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    active_window_seconds: int = Field(default=3600, ge=60)
+
+
 class CodexRemoteSshConfig(BaseModel):
     """配置经独立 SSH app-server proxy 只读观察远端 ChatGPT App。
 
@@ -246,6 +260,7 @@ class CodexConfig(BaseModel):
     )
     pet: CodexPetConfig = Field(default_factory=CodexPetConfig)
     remote_ssh: CodexRemoteSshConfig = Field(default_factory=CodexRemoteSshConfig)
+    app_state: CodexAppStateConfig = Field(default_factory=CodexAppStateConfig)
 
 
 class FocusActionConfig(BaseModel):

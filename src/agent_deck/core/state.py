@@ -274,6 +274,7 @@ class AgentStateStore:
         focus_target: str | None = None,
         parent_session_id: str | None = None,
         is_child_agent: bool = False,
+        finished_turn: tuple[str, datetime] | None = None,
     ) -> AgentState:
         """幂等写入外部扫描器观测到的当前 Agent 状态。
 
@@ -283,13 +284,15 @@ class AgentStateStore:
         `focus_target` 是可选激活目标，缺省时保留旧值；`parent_session_id` 和
         `is_child_agent` 描述外部扫描器识别出的父子关系。
         被动扫描器的 `IDLE` 观测是弱信号：若当前会话刚进入 `THINKING` 或 `RUNNING_TOOL`
-        不久，则保留 live working 状态，避免本地 rollout 扫描打断正在播放的 working 动画。
+        不久，则保留 live working 状态。若 `finished_turn` 证实该活动轮次已结束，则立即归为空闲。
         返回：更新后的 `AgentState`。
         错误处理：naive datetime 或非法模型字段由 ValueError/Pydantic 抛出。
         副作用：更新本实例内存状态和活跃工具集合；不访问外部 I/O。
         """
 
         _ensure_timezone_aware_datetime(observed_at)
+        if finished_turn is not None:
+            _ensure_timezone_aware_datetime(finished_turn[1])
         agent_key = f"{source.value}:{session_id}"
         current = self._states.get(agent_key)
         parent_agent_key = _parent_agent_key_from_session(
@@ -309,10 +312,16 @@ class AgentStateStore:
             if pending_count > 0 and status != AgentStatus.WAITING_USER
             else status
         )
-        next_status = _preserve_recent_live_working_status(
-            current,
-            observed_status,
-            observed_at,
+        confirmed_end = (
+            current is not None
+            and observed_status == AgentStatus.IDLE
+            and finished_turn is not None
+            and current.active_turn_id in (None, finished_turn[0])
+            and current.status_since <= finished_turn[1] <= observed_at
+        )
+        next_status = (
+            observed_status if confirmed_end
+            else _preserve_recent_live_working_status(current, observed_status, observed_at)
         )
         next_active_tool = _observed_active_tool(
             current=current,
@@ -353,6 +362,7 @@ class AgentStateStore:
                     if summary is not None
                     else current.last_summary,
                     "active_tool": next_active_tool,
+                    "active_turn_id": None if confirmed_end else current.active_turn_id,
                     "pending_decision_count": pending_count,
                     "focus_target": (
                         focus_target.strip()

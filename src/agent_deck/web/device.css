@@ -1,6 +1,6 @@
 /*
- * Agent Deck N4 Pro 设备预览样式。
- * 边界：只描述 mirabox.n4pro 的硬件外观、10 个主键、touch bar 和底部横排旋钮/LED。
+ * Agent Deck N4 系列设备预览样式。
+ * 边界：使用实测主键排列，根据 profile 隐藏标准版不支持的灯圈。
  */
 
 .device-wrap {
@@ -36,6 +36,24 @@
   --n4pro-led-opacity: 0.9;
 }
 
+.n4-pro[data-device-profile="mirabox.n4"] {
+  --n4pro-rail-left: 6.2%;
+  --n4pro-rail-right: 7.2%;
+  --n4pro-led-opacity: 0;
+}
+
+.n4-pro[data-device-profile="mirabox.n4"] .led,
+.n4-pro [hidden] {
+  display: none;
+}
+
+.applied-key-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
 .n4-pro::before {
   content: "";
   position: absolute;
@@ -61,7 +79,7 @@
   right: var(--n4pro-rail-right);
   top: 10.8%;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--device-main-columns, 5), minmax(0, 1fr));
   gap: 3.7%;
 }
 
@@ -548,6 +566,18 @@
 
 .touchbar-draft-preview strong {
   font-size: clamp(12px, 1.8vw, 22px);
+}
+
+.n4-strip-preview:not([hidden]) {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  align-content: center;
+}
+
+.n4-strip-preview img {
+  display: block;
+  width: 100%;
 }
 
 .touchbar-draft-preview small {

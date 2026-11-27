@@ -18,6 +18,7 @@ from threading import Event, Thread
 from zoneinfo import ZoneInfo
 
 import agent_deck.server.app as server_app
+import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
@@ -39,6 +40,7 @@ from agent_deck.core.events import AgentSource, EventType, NormalizedEvent
 from agent_deck.core.modes import DeckMode, DeckSelection
 from agent_deck.core.state import AgentStatus
 from agent_deck.hardware.fake import HardwareInput
+from agent_deck.hardware.streamdock_devices import StreamDockModel
 from agent_deck.hardware.streamdock_n4pro import StreamDockN4ProAnimationResult
 from agent_deck.hardware.streamdock_touchscreen import StreamDockTouchscreenRenderResult
 from agent_deck.rendering.key_surface import (
@@ -609,7 +611,10 @@ def test_configuration_api_applies_key_and_rotary_layouts_in_one_request() -> No
     )
 
 
-def test_rotary_input_executes_confirmed_system_control_and_renders_transient_hud() -> None:
+@pytest.mark.parametrize("device_model", tuple(StreamDockModel))
+def test_rotary_input_executes_confirmed_system_control_and_renders_transient_hud(
+    device_model: StreamDockModel,
+) -> None:
     """已应用旋钮 binding 应通过 executor 执行并显示短暂 HUD。
 
     入参：无；测试把旋钮 2 绑定到输出音量，并注入内存 executor。
@@ -621,7 +626,7 @@ def test_rotary_input_executes_confirmed_system_control_and_renders_transient_hu
     executor = InMemorySystemControlExecutor(output_volume_percent=48)
     layout = default_n4pro_rotary_layout().model_dump(mode="json")
     layout["controls"][1]["rotate_action"] = "adjust_output_volume"
-    with TestClient(create_app(system_control_executor=executor)) as client:
+    with TestClient(create_app(device_model=device_model, system_control_executor=executor)) as client:
         client.put("/ui/rotary-layout", json=layout)
         response = client.post(
             "/hardware/input",
@@ -1206,7 +1211,8 @@ def test_focus_action_can_be_disabled_for_diagnostics() -> None:
     assert status["interaction"]["last_action"]["status"] == "dry_run"
 
 
-def test_app_key_input_executes_local_app_action() -> None:
+@pytest.mark.parametrize("device_model", tuple(StreamDockModel))
+def test_app_key_input_executes_local_app_action(device_model: StreamDockModel) -> None:
     """App key press should execute the structured local App action.
 
     入参：无；测试内保存 App key layout 并注入 fake App action executor。
@@ -1241,7 +1247,7 @@ def test_app_key_input_executes_local_app_action() -> None:
             message=f"opened {app_name}",
         )
 
-    app = create_app(local_app_action_executor=fake_app_executor)
+    app = create_app(device_model=device_model, local_app_action_executor=fake_app_executor)
     with TestClient(app) as client:
         client.put(
             "/ui/key-layout",
@@ -2292,7 +2298,9 @@ def test_default_n4pro_renderer_input_callback_routes_sdk_events(
         副作用：保存 callback 到测试 dict。
         """
 
-        def __init__(self, *, input_callback: object | None = None) -> None:
+        def __init__(
+            self, *, input_callback: object | None = None, target_model: object = None
+        ) -> None:
             """保存 input callback。
 
             入参：`input_callback` 是 daemon 传入的 callback。
@@ -2411,7 +2419,9 @@ def test_default_n4pro_renderer_input_callback_routes_button_intents(
         副作用：保存 callback 到测试 dict。
         """
 
-        def __init__(self, *, input_callback: object | None = None) -> None:
+        def __init__(
+            self, *, input_callback: object | None = None, target_model: object = None
+        ) -> None:
             """保存 input callback。
 
             入参：`input_callback` 是 daemon 传入的 callback。
@@ -3275,3 +3285,28 @@ def _token_snapshot() -> CodexTokenUsageSnapshot:
         updated_at=datetime(2026, 6, 22, 12, 0, tzinfo=UTC),
         raw={},
     )
+
+
+def test_rotary_panel_cycle_exposes_hud_text() -> None:
+    """旋钮切换虚拟面板后应暴露 HUD 文本，供按键反馈使用。
+
+    入参：无；使用默认旋钮布局（knob 1 = cycle_virtual_panel）。
+    返回：无返回值；断言通过代表面板切换会生成可见的按键 HUD 标签。
+    错误处理：HUD 未设置或状态缺失时由 pytest 报告。
+    副作用：只在内存中渲染按键图，不访问真实 N4。
+    """
+
+    with TestClient(create_app()) as client:
+        response = client.post(
+            "/hardware/input",
+            json=_hardware_input(
+                kind="knob",
+                index=1,
+                value={"action": "rotate", "direction": "right"},
+            ),
+        )
+        status = client.get("/status").json()
+
+    assert response.status_code == 200
+    assert response.json()["handled"] is True
+    assert status["rotary"]["hud_text"]

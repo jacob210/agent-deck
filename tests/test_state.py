@@ -279,6 +279,34 @@ def test_observed_idle_does_not_interrupt_recent_live_working_state() -> None:
     assert state.active_tool == "shell"
 
 
+def test_confirmed_observed_turn_end_bypasses_working_grace() -> None:
+    """验证只有时间有效且属于当前轮次的结束记录才立即清除运行画面。"""
+
+    store = AgentStateStore()
+    started_at = datetime(2026, 6, 12, 8, 2, tzinfo=UTC)
+    store.apply(_event(EventType.TURN_STARTED, started_at, turn_id="active"))
+    ended_at = started_at + timedelta(seconds=3)
+    observed_at = ended_at + timedelta(seconds=2)
+    observed = {
+        "source": AgentSource.CODEX,
+        "session_id": "session-1",
+        "observed_at": observed_at,
+        "status": AgentStatus.IDLE,
+    }
+    for previous_end in (
+        ("old", ended_at),
+        ("active", started_at - timedelta(seconds=1)),
+        ("active", observed_at + timedelta(seconds=1)),
+    ):
+        state = store.upsert_observed_state(**observed, finished_turn=previous_end)
+        assert state.status == AgentStatus.THINKING
+        assert state.active_turn_id == "active"
+
+    state = store.upsert_observed_state(**observed, finished_turn=("active", ended_at))
+    assert state.status == AgentStatus.IDLE
+    assert state.active_turn_id is None
+
+
 def test_tool_completed_with_pending_keeps_approval_needed() -> None:
     """Verify pending approvals dominate tool completion status.
 

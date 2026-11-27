@@ -18,6 +18,11 @@ from agent_deck.rendering.appearance import (
     RenderPalette,
     resolve_render_palette,
 )
+from agent_deck.rendering.n4_strip import (
+    N4_STRIP_SIZE,
+    draw_n4_strip_text,
+    n4_strip_text_span,
+)
 from agent_deck.rendering.n4pro_panel import (
     N4PRO_BACKGROUND_COLOR,
     N4PRO_BACKGROUND_SIZE,
@@ -162,6 +167,55 @@ def render_quota_panel(
             value_font=value_font,
             percent_font=percent_font,
             palette=palette,
+        )
+    return image
+
+
+def render_n4_quota_strip(
+    snapshot: CodexQuotaSnapshot,
+    *,
+    window: str,
+    appearance: DeckAppearanceSettings | None = None,
+) -> Image.Image:
+    """在一张连续画布绘制额度，保留套餐与各行进度条的整体布局。"""
+
+    palette = _quota_palette(appearance)
+    image = Image.new("RGB", N4_STRIP_SIZE, palette.background)
+    draw = ImageDraw.Draw(image)
+    credit_font = _load_font(14, bold=True)
+    body = _load_font(18, bold=True)
+    reset_font = _load_font(14, bold=False)
+    plan_label = snapshot.plan_short_label or snapshot.plan_display_name
+    plan_left, _ = n4_strip_text_span(0)
+    plan_font = _load_font(44, bold=True)
+    draw_n4_strip_text(
+        draw, plan_label,
+        slot=0, y=27, font=plan_font, fill=palette.foreground,
+    )
+    _draw_reset_credit_marker(
+        draw, available_count=snapshot.reset_credits_available,
+        origin=(plan_left, 82), icon_size=13, font=credit_font,
+    )
+    bar_left, _ = n4_strip_text_span(2)
+    reset_left, _ = n4_strip_text_span(3)
+    bar_right = reset_left - 11
+    rows = _quota_rows(snapshot, window=window)
+    start_y = 37 if len(rows) == 1 else 17
+    for index, (label, percent, reset, accent) in enumerate(rows):
+        y = start_y + index * 40
+        draw_n4_strip_text(draw, label, slot=1, y=y, font=body, fill=palette.foreground)
+        draw.rounded_rectangle(
+            (bar_left, y + 5, bar_right, y + 17), radius=6,
+            fill=palette.divider if palette.custom else _TRACK,
+        )
+        if percent:
+            end = bar_left + round((bar_right - bar_left) * percent / 100)
+            draw.rounded_rectangle((bar_left, y + 5, end, y + 17), radius=6, fill=accent)
+        draw_n4_strip_text(draw, f"{percent}%", slot=2, y=y + 17, font=credit_font, fill=accent)
+        _draw_reset_icon(draw, (reset_left + 6, y + 11), 10, color=palette.muted_foreground)
+        draw_n4_strip_text(
+            draw, reset, slot=3, y=y + 2, font=reset_font,
+            fill=palette.muted_foreground, indent=17,
         )
     return image
 

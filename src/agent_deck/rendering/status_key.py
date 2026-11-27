@@ -200,6 +200,82 @@ def render_usage_summary_key_image(
     return _downsample(canvas, size)
 
 
+def render_unavailable_status_key_image(
+    *,
+    size: tuple[int, int] = N4PRO_STATUS_KEY_SIZE,
+    appearance: DeckAppearanceSettings | None = None,
+) -> Image.Image:
+    """渲染数据源不可用时的状态按键占位图。
+
+    入参：`size` 是输出尺寸；``appearance`` 可覆盖中性背景。
+    返回：RGB `Image`，显示破折号与 `N/A`，保证按键不会因缺少 snapshot 而黑屏。
+    错误处理：尺寸过小时抛 `ValueError`。
+    副作用：只创建内存图片，不读取数据源、不访问硬件。
+    """
+
+    _validate_key_size(size)
+    palette = _status_palette(appearance)
+    canvas = _new_canvas(size, palette=palette)
+    draw = ImageDraw.Draw(canvas)
+    _draw_key_surface(draw, size, palette=palette)
+    _draw_fitted_text(
+        draw,
+        "—",
+        bounds=(8, 24, 104, 64),
+        max_size=34,
+        min_size=24,
+        fill=palette.muted_foreground,
+        bold=True,
+        anchor="mm",
+    )
+    _draw_fitted_text(
+        draw,
+        "N/A",
+        bounds=(8, 66, 104, 88),
+        max_size=16,
+        min_size=12,
+        fill=palette.muted_foreground,
+        bold=True,
+        anchor="mm",
+    )
+    return _downsample(canvas, size)
+
+
+def render_panel_hud_key_image(
+    text: str,
+    *,
+    size: tuple[int, int] = N4PRO_STATUS_KEY_SIZE,
+    appearance: DeckAppearanceSettings | None = None,
+) -> Image.Image:
+    """渲染旋钮面板切换的短暂 HUD 按键图。
+
+    普通 N4 的触屏无法在同一次 USB 连接内重绘，旋钮切面板时用一张按键图作为可见反馈。
+
+    入参：`text` 是 8 字符以内的面板标签；`size` 是输出尺寸；``appearance`` 可覆盖中性背景。
+    返回：RGB `Image`，带强调边框和居中大写标签。
+    错误处理：尺寸过小时抛 `ValueError`；空文本按 `-` 绘制。
+    副作用：只创建内存图片，不访问硬件。
+    """
+
+    _validate_key_size(size)
+    palette = _status_palette(appearance)
+    canvas = _new_canvas(size, palette=palette)
+    draw = ImageDraw.Draw(canvas)
+    _draw_key_surface(draw, size, palette=palette)
+    label = (text or "-")[:8].upper()
+    _draw_fitted_text(
+        draw,
+        label,
+        bounds=(6, 30, 106, 82),
+        max_size=26,
+        min_size=12,
+        fill=palette.foreground,
+        bold=True,
+        anchor="mm",
+    )
+    return _downsample(canvas, size)
+
+
 def usage_sparkline_values(
     snapshot: CodexTokenUsageSnapshot,
     *,

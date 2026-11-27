@@ -1,9 +1,9 @@
 <!doctype html>
 <!--
-Agent Deck N4 Pro configuration GUI prototype.
+Agent Deck N4 系列配置界面。
 
 Assumptions:
-- 第一版只配置 N4 Pro 的 10 个主按键。
+- N4 和 N4 Pro 均配置 10 个主按键，型号和额外能力由 daemon 提供。
 - N4 Pro 的 touch bar 在主键下方，4 个旋钮/LED 在 touch bar 下方横排。
 - Touch bar 只作为全局虚拟面板预览，不承载按键详情。
 - GUI 修改先停留在本地预览，点击保存并应用后写入 daemon runtime。
@@ -32,9 +32,9 @@ Reasoning:
         }
       })();
     </script>
-    <link rel="stylesheet" href="/web/app.css?v=20260716-stable-workspace1" />
-    <link rel="stylesheet" href="/web/device.css?v=20260723-flat-touchbar1" />
-    <link rel="stylesheet" href="/web/controls.css?v=20260723-display-appearance1" />
+    <link rel="stylesheet" href="/web/app.css?v=20261128-topbar-actions" />
+    <link rel="stylesheet" href="/web/device.css?v=20261128-n4-strip-frame" />
+    <link rel="stylesheet" href="/web/controls.css?v=20261128-topbar-actions" />
   </head>
   <body>
     <a class="skip-link" href="#mainWorkspace">跳到布局编辑器</a>
@@ -44,33 +44,37 @@ Reasoning:
           <img class="brand-mark" src="/assets/logo_command_core.png" alt="Agent Deck" width="30" height="30" fetchpriority="high" />
           <div class="brand-name">Agent Deck</div>
         </div>
-        <div class="device-pill" aria-live="polite">
-          <span id="deviceDot" class="status-dot"></span>
-          <span id="deviceState">N4 Pro · 检查中</span>
+        <div class="device-navigation">
+          <div class="device-pill" aria-live="polite">
+            <span id="deviceDot" class="status-dot"></span>
+            <span id="deviceState">检查设备中</span>
+          </div>
+          <a id="peerDeviceLink" hidden></a>
         </div>
-        <button id="themeToggle" class="theme-toggle header-theme-toggle" type="button" aria-pressed="false" aria-label="切换到亮色主题" title="切换主题">
-          <span id="themeToggleIcon" class="theme-toggle-icon" aria-hidden="true">☀</span>
-        </button>
         <div class="top-actions">
           <div class="top-statuses" aria-live="polite">
             <span id="syncState" class="status-chip">检查中</span>
           </div>
           <button id="saveButton" class="primary-button" type="button" disabled>保存并应用</button>
         </div>
+        <button id="themeToggle" class="theme-toggle header-theme-toggle" type="button" aria-pressed="false" aria-label="切换到亮色主题" title="切换主题">
+          <span id="themeToggleIcon" class="theme-toggle-icon" aria-hidden="true">☀</span>
+        </button>
       </header>
 
       <main id="mainWorkspace" class="workspace">
-        <section class="stage" aria-label="N4 Pro 布局预览">
+        <section id="deviceStage" class="stage" aria-label="设备布局预览">
           <div class="device-wrap">
             <div class="n4-pro" data-device-profile="mirabox.n4pro">
-              <div class="device-label">N4 Pro</div>
+              <div id="deviceLabel" class="device-label">N4 Pro</div>
               <button id="appearanceControl" class="appearance-control" type="button" aria-label="配置 Key 与 Touch bar 显示外观" aria-pressed="false">显示外观</button>
               <div id="keyGrid" class="key-grid"></div>
               <button id="petsPanelControl" class="touchbar" type="button" aria-label="配置 Touch bar（PETS 虚拟面板）" aria-pressed="false">
                 <span class="touchbar-draft-preview" aria-hidden="true">
                   <strong>AGENT DECK</strong>
-                  <small>Touch bar preview</small>
+                  <small id="displayPreviewLabel">Touch bar preview</small>
                 </span>
+                <span id="n4StripPreview" class="n4-strip-preview" hidden aria-hidden="true"></span>
               </button>
               <div id="knobStrip" class="knob-strip" aria-label="N4 Pro 旋钮配置">
                 <button class="knob-cell" type="button" data-knob="knob_1" aria-label="旋钮 1"><span class="knob"></span><span class="led"></span></button>
@@ -119,6 +123,6 @@ Reasoning:
     </div>
 
     <script src="/web/surface-swap.js?v=20260716-key-swap5"></script>
-    <script src="/web/app.js?v=20260723-display-appearance1"></script>
+    <script src="/web/app.js?v=20261128-n4-strip-background"></script>
   </body>
 </html>

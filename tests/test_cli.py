@@ -444,6 +444,39 @@ def test_n4pro_status_json_is_narrow_view_over_hardware_status(
     assert payload["warnings"] == []
 
 
+def test_n4_status_json_reports_n4_profile_and_splash_command(monkeypatch: Any) -> None:
+    """验证 N4 status 会报告普通 N4 profile 与显式 splash 命令。
+
+    入参：`monkeypatch` 注入只读 probe 和空进程扫描。
+    返回：无返回值；断言通过表示普通 N4 不会被归类为 unknown 或 N4 Pro。
+    错误处理：CLI 退出码或 JSON 字段不匹配时由 pytest 报告。
+    副作用：只运行 Typer in-process，不访问真实硬件。
+    """
+
+    monkeypatch.setattr(
+        cli,
+        "probe_streamdock_devices",
+        lambda: [
+            ProbeResult(
+                device_type="StreamDockN4",
+                path="n4",
+                can_open=True,
+                can_init=False,
+            )
+        ],
+    )
+    monkeypatch.setattr(cli, "_scan_hardware_occupants", lambda: [])
+
+    result = runner.invoke(cli.ctl_app, ["hardware", "n4", "status", "--json"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["n4_devices"][0]["profile"] == "mirabox.n4"
+    assert payload["splash_command"] == "agent-deckctl hardware n4 splash"
+    assert payload["can_rewrite_splash"] is True
+    assert payload["warnings"] == []
+
+
 def test_scan_hardware_occupants_parses_ps_output(monkeypatch: Any) -> None:
     """验证疑似硬件占用进程扫描能解析 ps 输出。
 

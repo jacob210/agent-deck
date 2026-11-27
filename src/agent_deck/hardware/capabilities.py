@@ -10,9 +10,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from agent_deck.hardware.streamdock_devices import StreamDockModel, streamdock_usb_identities
 
 
 class ProfileFamily(StrEnum):
@@ -169,6 +171,7 @@ class TouchCapability(BaseModel):
 
     has_touch_points: bool = False
     has_swipe: bool = False
+    tap_regions: int = Field(default=0, ge=0)
     notes: tuple[str, ...] = ()
 
 
@@ -405,6 +408,43 @@ class LightCapability(BaseModel):
         return self
 
 
+class PhysicalImageGrid(BaseModel):
+    """描述一组可寻址的物理图像位置及 SDK 原生格式，不进行渲染或写入。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    columns: int = Field(gt=0)
+    rows: int = Field(gt=0)
+    first_logical_key: int = Field(gt=0)
+    native_size: tuple[int, int]
+    encoding: Literal["PNG", "JPEG"]
+    rotation_degrees: Literal[0, 90, 180, 270]
+    wire_image_slots: tuple[int, ...]
+
+    @model_validator(mode="after")
+    def _validate_grid(self) -> PhysicalImageGrid:
+        """校验尺寸、位置数和写图地址；通过时返回原模型，否则抛出 ValueError。"""
+
+        _ensure_positive_size(self.native_size, field_name="physical grid native_size")
+        if len(self.wire_image_slots) != self.rows * self.columns:
+            raise ValueError("wire_image_slots must cover the physical grid")
+        if len(set(self.wire_image_slots)) != len(self.wire_image_slots) or any(
+            not 0 < slot < 256 for slot in self.wire_image_slots
+        ):
+            raise ValueError("wire_image_slots must be unique positive byte addresses")
+        return self
+
+
+class PhysicalDeviceLayout(BaseModel):
+    """模型化 SDK 图像位置；次显示的硬件布局信息不代表功能已启用。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    device_usb_ids: tuple[tuple[int, int], ...]
+    main: PhysicalImageGrid
+    secondary: PhysicalImageGrid
+
+
 class DeviceCapabilityProfile(BaseModel):
     """描述一个硬件 profile 可被 Agent Deck 安全使用的能力边界。
 
@@ -421,6 +461,7 @@ class DeviceCapabilityProfile(BaseModel):
     display_name: str
     family: ProfileFamily
     key_count: int
+    physical_layout: PhysicalDeviceLayout | None = None
     key_image: KeyImageCapability | None = None
     secondary_key_count: int = 0
     background: BackgroundSurfaceCapability | None = None
@@ -494,6 +535,17 @@ class DeviceCapabilityProfile(BaseModel):
             raise ValueError("INPUT cannot be enabled in a hardware profile by default")
         if self.touch is not None and self.background is None:
             raise ValueError("touch capability requires a background surface")
+        if self.physical_layout is not None:
+            main = self.physical_layout.main
+            secondary = self.physical_layout.secondary
+            if (
+                main.first_logical_key != 1
+                or len(secondary.wire_image_slots) != self.secondary_key_count
+                or secondary.first_logical_key != len(main.wire_image_slots) + 1
+                or len(main.wire_image_slots) + self.secondary_key_count != self.key_count
+                or set(main.wire_image_slots) & set(secondary.wire_image_slots)
+            ):
+                raise ValueError("physical layout does not match key counts or addresses")
         return self
 
     def supports_action(self, level: SafeActionLevel) -> bool:
@@ -595,6 +647,29 @@ _RICH_CONTEXT_ACTIONS = frozenset(
     }
 )
 
+def _streamdock_image_layout(
+    model: StreamDockModel,
+    *,
+    encoding: Literal["PNG", "JPEG"],
+    secondary_count: int,
+) -> PhysicalDeviceLayout:
+    """创建 N4 系列共有的两排主键和型号独立的次显示原生地址信息。"""
+
+    return PhysicalDeviceLayout(
+        device_usb_ids=streamdock_usb_identities(model),
+        main=PhysicalImageGrid(
+            columns=5, rows=2, first_logical_key=1, native_size=(112, 112),
+            encoding=encoding, rotation_degrees=180,
+            wire_image_slots=(11, 12, 13, 14, 15, 6, 7, 8, 9, 10),
+        ),
+        secondary=PhysicalImageGrid(
+            columns=secondary_count, rows=1, first_logical_key=11,
+            native_size=(176, 112), encoding=encoding, rotation_degrees=180,
+            wire_image_slots=tuple(range(1, secondary_count + 1)),
+        ),
+    )
+
+
 _BUILT_IN_DEVICE_PROFILES = MappingProxyType(
     {
         "mirabox.n4pro": _profile(
@@ -602,6 +677,9 @@ _BUILT_IN_DEVICE_PROFILES = MappingProxyType(
             display_name="MiraBox Stream Dock N4 Pro",
             family=ProfileFamily.RICH_TOUCH_ROTARY,
             key_count=15,
+            physical_layout=_streamdock_image_layout(
+                StreamDockModel.N4_PRO, encoding="PNG", secondary_count=5,
+            ),
             key_image=KeyImageCapability(
                 size=(96, 96),
                 format="PNG",
@@ -665,12 +743,35 @@ _BUILT_IN_DEVICE_PROFILES = MappingProxyType(
             display_name="MiraBox Stream Dock N4",
             family=ProfileFamily.KEY_GRID_WITH_STATUS_STRIP,
             key_count=14,
-            key_image=KeyImageCapability(size=(112, 112), format="JPEG"),
+            physical_layout=_streamdock_image_layout(
+                StreamDockModel.N4, encoding="JPEG", secondary_count=4,
+            ),
+            key_image=KeyImageCapability(size=(112, 112), format="JPEG", supports_animation=True),
             secondary_key_count=4,
             background=BackgroundSurfaceCapability(size=(800, 480), format="JPEG"),
+            touch=TouchCapability(
+                tap_regions=4,
+                notes=("Discrete strip taps; swipe direction has not been verified.",),
+            ),
+            rotary=RotaryCapability(
+                controls=tuple(
+                    RotaryControlCapability(
+                        id=f"knob_{index}",
+                        supports_rotate=True,
+                        supports_press=True,
+                    )
+                    for index in range(1, 5)
+                )
+            ),
+            display_brightness=DisplayBrightnessCapability(
+                supports_set=True,
+                scope="device_global",
+            ),
             safe_action_levels=_LOW_RISK_ACTIONS,
+            requires_single_session_composite_write=True,
             known_limitations=(
-                "Official and Companion docs mention knobs/touch strip/swipe, but current vendored Python SDK exposure is unverified.",
+                "Swipe direction remains unverified.",
+                "The current firmware accepts only one full background per USB connection.",
             ),
         ),
         "mirabox.n3": _profile(

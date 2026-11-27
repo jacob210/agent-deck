@@ -62,10 +62,12 @@ def resolve_n4pro_pets_panel_settings_path(path: Path | None = None) -> Path:
 
 def load_n4pro_pets_panel_settings(
     path: Path,
+    *,
+    device_profile: str = _DEVICE_PROFILE,
 ) -> N4ProPetsPanelSettings | None:
     """从版本化 JSON envelope 读取 PETS 面板设置。
 
-    入参：``path`` 是精确设置文件。
+    入参：``path`` 是精确设置文件；``device_profile`` 为预期型号。
     返回：文件不存在时返回 None；有效文件返回冻结设置。
     错误处理：I/O、JSON、版本/profile 或模型校验失败时抛专用错误。
     副作用：只读指定文件，不访问 Codex、SSH 或硬件。
@@ -91,7 +93,7 @@ def load_n4pro_pets_panel_settings(
         raise PetsPanelSettingsStoreError(
             f"PETS 面板设置文件 {path} 的 version 不支持: {data.get('version')!r}"
         )
-    if data.get("device_profile") != _DEVICE_PROFILE:
+    if data.get("device_profile") != device_profile:
         raise PetsPanelSettingsStoreError(
             f"PETS 面板设置文件 {path} 的 device_profile 不支持: "
             f"{data.get('device_profile')!r}"
@@ -112,16 +114,18 @@ def load_n4pro_pets_panel_settings(
 def save_n4pro_pets_panel_settings(
     settings: N4ProPetsPanelSettings,
     path: Path,
+    *,
+    device_profile: str = _DEVICE_PROFILE,
 ) -> None:
     """原子保存一份已校验 PETS 面板设置。
 
-    入参：``settings`` 是完整冻结设置；``path`` 是用户级或测试路径。
+    入参：``settings`` 是完整冻结设置；``path`` 是目标路径；``device_profile`` 为写入的型号。
     返回：无显式返回。
     错误处理：建目录、临时写入或 replace 失败时抛专用错误。
     副作用：创建父目录并原子替换目标 JSON，不修改其他配置文件。
     """
 
-    envelope = _build_store_envelope(settings)
+    envelope = _build_store_envelope(settings, device_profile=device_profile)
     temp_path = path.with_name(f"{path.name}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,10 +140,12 @@ def save_n4pro_pets_panel_settings(
         ) from exc
 
 
-def _build_store_envelope(settings: N4ProPetsPanelSettings) -> dict[str, Any]:
+def _build_store_envelope(
+    settings: N4ProPetsPanelSettings, *, device_profile: str,
+) -> dict[str, Any]:
     """构造包含版本和设备 profile 的稳定磁盘 envelope。
 
-    入参：``settings`` 是待保存设置。
+    入参：``settings`` 是待保存设置；``device_profile`` 为写入的型号。
     返回：JSON-safe dict。
     错误处理：无。
     副作用：无。
@@ -147,6 +153,6 @@ def _build_store_envelope(settings: N4ProPetsPanelSettings) -> dict[str, Any]:
 
     return {
         "version": _STORE_VERSION,
-        "device_profile": _DEVICE_PROFILE,
+        "device_profile": device_profile,
         "settings": settings.model_dump(mode="json"),
     }

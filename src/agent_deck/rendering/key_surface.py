@@ -278,6 +278,24 @@ def default_n4pro_key_layout() -> N4ProKeyLayout:
     )
 
 
+def default_n4_key_layout() -> N4ProKeyLayout:
+    """用可实时刷新的三个主键呈现额度、用量与宠物；其余沿用通用布局。"""
+
+    quick_kinds = (
+        KeySurfaceKind.QUOTA_STATUS,
+        KeySurfaceKind.USAGE_SUMMARY,
+        KeySurfaceKind.CODEX_PET,
+    )
+    layout = default_n4pro_key_layout()
+    keys = tuple(
+        N4ProKeyBinding(index=key.index, kind=quick_kinds[key.index])
+        if key.index < len(quick_kinds)
+        else key
+        for key in layout.keys
+    )
+    return N4ProKeyLayout(keys=keys)
+
+
 def project_n4pro_key_layout(
     layout: N4ProKeyLayout,
     sorted_states: list[AgentState],

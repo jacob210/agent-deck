@@ -22,6 +22,9 @@ class FakeN4ProKeyDevice:
     副作用：把方法调用记录到 `calls`，不访问硬件。
     """
 
+    vendor_id = 0x5548
+    product_id = 0x1008
+
     def __init__(self, path: str = "n4pro-path", set_result: object = 0) -> None:
         """初始化 fake 设备。
 
@@ -115,6 +118,9 @@ class FakeOtherKeyDevice(FakeN4ProKeyDevice):
     错误处理：无。
     副作用：仅记录调用。
     """
+
+    vendor_id = 0x1234
+    product_id = 0x5678
 
 
 class FakeKeyManager:

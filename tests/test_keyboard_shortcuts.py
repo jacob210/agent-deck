@@ -22,6 +22,8 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageFont
 from pydantic import ValidationError
 
+from agent_deck.hardware.streamdock_devices import StreamDockModel
+
 from agent_deck.actions.key_icon_store import ShortcutIconStore
 from agent_deck.actions.keyboard import (
     KeyboardShortcutCapability,
@@ -613,8 +615,10 @@ def _shortcut_layout_body() -> dict[str, object]:
     return body
 
 
+@pytest.mark.parametrize("device_model", tuple(StreamDockModel))
 def test_daemon_api_exposes_permission_and_runs_hardware_shortcut(
     tmp_path: Path,
+    device_model: StreamDockModel,
 ) -> None:
     """daemon 应显式请求权限，并把物理按键无阻塞提交到 executor。
 
@@ -627,6 +631,7 @@ def test_daemon_api_exposes_permission_and_runs_hardware_shortcut(
     executor = _RecordingExecutor(permission=False)
     settings_opener = Mock()
     app = create_app(
+        device_model=device_model,
         keyboard_shortcut_executor=executor,
         keyboard_accessibility_settings_opener=settings_opener,
         shortcut_icon_store_path=tmp_path / "icons",

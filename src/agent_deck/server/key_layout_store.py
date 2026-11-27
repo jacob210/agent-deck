@@ -52,10 +52,12 @@ def resolve_n4pro_key_layout_path(path: Path | None = None) -> Path:
     return _USER_KEY_LAYOUT_PATH
 
 
-def load_n4pro_key_layout(path: Path) -> N4ProKeyLayout | None:
+def load_n4pro_key_layout(
+    path: Path, *, device_profile: str = _DEVICE_PROFILE,
+) -> N4ProKeyLayout | None:
     """从 JSON 文件读取 N4 Pro key layout。
 
-    入参：`path` 是 key layout JSON envelope 路径。
+    入参：`path` 是 key layout JSON envelope 路径；`device_profile` 为预期型号。
     返回：文件不存在时返回 None；文件存在且有效时返回 `N4ProKeyLayout`。
     错误处理：读取失败、JSON 非法、设备 profile 不匹配或 layout 校验失败时抛
     `KeyLayoutStoreError`。
@@ -79,7 +81,7 @@ def load_n4pro_key_layout(path: Path) -> N4ProKeyLayout | None:
         raise KeyLayoutStoreError(
             f"key layout 文件 {path} 的 version 不支持: {version!r}"
         )
-    if data.get("device_profile") != _DEVICE_PROFILE:
+    if data.get("device_profile") != device_profile:
         raise KeyLayoutStoreError(
             f"key layout 文件 {path} 的 device_profile 不支持: "
             f"{data.get('device_profile')!r}"
@@ -93,16 +95,18 @@ def load_n4pro_key_layout(path: Path) -> N4ProKeyLayout | None:
         raise KeyLayoutStoreError(f"key layout 文件 {path} 校验失败: {exc}") from exc
 
 
-def save_n4pro_key_layout(layout: N4ProKeyLayout, path: Path) -> None:
+def save_n4pro_key_layout(
+    layout: N4ProKeyLayout, path: Path, *, device_profile: str = _DEVICE_PROFILE,
+) -> None:
     """把 N4 Pro key layout 原子写入 JSON 文件。
 
-    入参：`layout` 是已校验的 10 键布局；`path` 是目标 JSON 文件路径。
+    入参：`layout` 是已校验的 10 键布局；`path` 是目标 JSON 文件路径；`device_profile` 为写入的型号。
     返回：无显式返回值。
     错误处理：目录创建、临时文件写入或 replace 失败时抛 `KeyLayoutStoreError`。
     副作用：创建目标父目录，写入同目录临时文件，并用 replace 更新目标文件。
     """
 
-    envelope = _build_store_envelope(layout)
+    envelope = _build_store_envelope(layout, device_profile=device_profile)
     temp_path = path.with_name(f"{path.name}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,10 +119,12 @@ def save_n4pro_key_layout(layout: N4ProKeyLayout, path: Path) -> None:
         raise KeyLayoutStoreError(f"无法写入 key layout 文件 {path}: {exc}") from exc
 
 
-def _build_store_envelope(layout: N4ProKeyLayout) -> dict[str, Any]:
+def _build_store_envelope(
+    layout: N4ProKeyLayout, *, device_profile: str,
+) -> dict[str, Any]:
     """构造磁盘 JSON envelope。
 
-    入参：`layout` 是已校验的 N4 Pro key layout。
+    入参：`layout` 是已校验的布局；`device_profile` 为写入的型号。
     返回：包含版本、设备 profile 和 layout JSON 的 dict。
     错误处理：无。
     副作用：无。
@@ -126,6 +132,6 @@ def _build_store_envelope(layout: N4ProKeyLayout) -> dict[str, Any]:
 
     return {
         "version": _STORE_VERSION,
-        "device_profile": _DEVICE_PROFILE,
+        "device_profile": device_profile,
         "layout": layout.model_dump(mode="json"),
     }

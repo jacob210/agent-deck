@@ -102,6 +102,33 @@ def test_catalog_rejects_out_of_bounds_entry(tmp_path: Path) -> None:
     assert snapshot.descriptors == ()
 
 
+def test_local_builtin_selection_loads_dot_delimited_desktop_asset(tmp_path: Path) -> None:
+    """用本地模拟 ASAR 验证内置选择能同时驱动主键和触屏。"""
+
+    asar_path = tmp_path / "app.asar"
+    _write_asar(
+        asar_path, [("webview/assets/bsod-spritesheet-v5.f4386b.webp", _webp_payload())],
+    )
+    home = tmp_path / "codex"
+    home.mkdir()
+    (home / "config.toml").write_text('[desktop]\nselected-avatar-id = "bsod"\n')
+    runtime = CodexPetRuntime(
+        enabled=True,
+        panel_fps=8,
+        motion=CodexPetMotion.FULL,
+        cache_root=tmp_path / "cache",
+        fallback_key_path=None,
+        resolver=CodexPetResolver(environment={"CODEX_HOME": str(home)}),
+        builtin_catalog=CodexBuiltinPetCatalog(app_asar_paths=(asar_path,)),
+    )
+    result = runtime.refresh()
+    assert result is not None and result.is_available
+    key_source, _ = runtime.key_image_source()
+    assert isinstance(key_source, Path) and key_source.is_file()
+    _, background = runtime.panel_background()
+    assert background is not None and background.size == (800, 480)
+
+
 def test_runtime_renders_remote_actor_from_builtin_catalog(tmp_path: Path) -> None:
     """远端活动任务可按策略分配内置宠物并生成完整 N4 Pro 背景。"""
 

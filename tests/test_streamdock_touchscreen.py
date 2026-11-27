@@ -25,6 +25,9 @@ class FakeN4ProDevice:
     副作用：把方法调用记录到 `calls`，不访问硬件。
     """
 
+    vendor_id = 0x5548
+    product_id = 0x1008
+
     def __init__(self, path: str = "n4pro-path", set_result: object = 0) -> None:
         """初始化 fake 设备。
 
@@ -132,6 +135,9 @@ class FakeOtherDevice(FakeN4ProDevice):
     错误处理：无。
     副作用：仅记录调用。
     """
+
+    vendor_id = 0x1234
+    product_id = 0x5678
 
 
 class FakeManager:
@@ -258,6 +264,46 @@ def test_render_touchscreen_image_to_n4pro_skips_non_n4pro() -> None:
     assert result.ok is False
     assert result.error == "no N4 Pro device found"
     assert other.calls == []
+
+
+def test_explicit_splash_targets_only_requested_usb_model():
+    """两设备同时在线时只初始化并写入指定设备。"""
+
+    pro = FakeN4ProDevice()
+    n4 = FakeN4ProDevice()
+    n4.vendor_id, n4.product_id = 0x6602, 0x1001
+    n4.set_result = 0x05000001
+    image = Image.new("RGB", (800, 480))
+
+    pro_result = render_dual_device_touchscreen_image_to_n4pro(
+        image, manager=FakeManager([n4, pro])
+    )
+    assert pro_result.ok
+    assert n4.calls == []
+
+    pro.calls.clear()
+    n4_result = render_dual_device_touchscreen_image_to_n4pro(
+        image, manager=FakeManager([pro, n4]), allow_plain_n4=True
+    )
+    assert not n4_result.ok
+    assert n4_result.sdk_result == "83886081"
+    assert pro.calls == []
+
+
+def test_n4_splash_refuses_second_full_write_in_same_usb_connection(monkeypatch):
+    """N4 CLI 重复写整屏会在打开设备之前被拒绝。"""
+
+    from agent_deck.hardware import streamdock_touchscreen
+
+    n4 = FakeN4ProDevice(path="DevSrvsID:12345")
+    n4.vendor_id, n4.product_id = 0x6602, 0x1001
+    monkeypatch.setattr(streamdock_touchscreen, "_read_plain_n4_painted_path", lambda: n4.path)
+    result = render_dual_device_touchscreen_image_to_n4pro(
+        Image.new("RGB", (800, 480)), manager=FakeManager([n4]), allow_plain_n4=True,
+    )
+    assert not result.ok
+    assert "already written" in result.error
+    assert n4.calls == []
 
 
 def test_render_touchscreen_image_to_n4pro_reports_failed_open() -> None:

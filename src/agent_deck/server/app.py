@@ -15,6 +15,7 @@ import asyncio
 import math
 import base64
 import binascii
+import subprocess
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
@@ -28,6 +29,7 @@ from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, Response
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_deck.actions.app_icon_cache import (
@@ -109,6 +111,8 @@ from agent_deck.config import (
 )
 from agent_deck.hardware.fake import FakeHardwareSurface, HardwareInput
 from agent_deck.hardware.capabilities import get_device_profile
+from agent_deck.hardware.streamdock_devices import StreamDockModel
+from agent_deck.hardware.streamdock_n4 import N4_SECONDARY_KEYS, N4StripTap
 from agent_deck.hardware.streamdock_n4pro import (
     StreamDockN4ProAnimationResult,
     StreamDockN4ProPersistentAnimator,
@@ -145,6 +149,7 @@ from agent_deck.rendering.codex_key_frame_compositor import (
 )
 from agent_deck.rendering.key_surface import (
     N4ProKeyLayout,
+    default_n4_key_layout,
     default_n4pro_key_layout,
 )
 from agent_deck.rendering.layout import LayoutPlan, build_layout_plan
@@ -166,6 +171,13 @@ from agent_deck.rendering.control_feedback import (
     feedback_is_active,
     render_control_feedback_touchscreen,
 )
+from agent_deck.rendering.n4_strip import (
+    N4_STRIP_SIZE,
+    join_n4_strip,
+    render_n4_static_background,
+    render_n4_strip_feedback,
+    split_n4_strip,
+)
 from agent_deck.rendering.n4pro_panel import N4PRO_LOGICAL_PANEL_VIEWPORT
 from agent_deck.rendering.rotary_surface import (
     N4ProRotaryLayout,
@@ -175,12 +187,15 @@ from agent_deck.rendering.rotary_surface import (
 )
 from agent_deck.rendering.logical_panel_touchscreen import (
     render_logical_panel_touchscreen,
+    render_n4_token_strip,
     render_token_usage_touchscreen,
 )
-from agent_deck.rendering.quota_touchscreen import render_quota_touchscreen
+from agent_deck.rendering.quota_touchscreen import render_n4_quota_strip, render_quota_touchscreen
 from agent_deck.rendering.status_key import (
     QuotaStatusWindow,
+    render_panel_hud_key_image,
     render_quota_status_key_image,
+    render_unavailable_status_key_image,
     render_usage_summary_key_image,
 )
 from agent_deck.rendering.shortcut_key import ShortcutKeyImageCache
@@ -721,20 +736,21 @@ class LogicalPanelImageCache:
     """缓存 logical panel 基础背景图，避免输入路径重复聚合和绘制。
 
     入参：无；缓存 key 由 quota/token 的展示数据指纹和当前周期组成。
-    返回：普通 Python 对象，通过品牌、quota 与 usage 方法返回已完成的 800x480 Pillow 图像。
+    返回：供当前设备使用的逻辑面板缓存，包含 N4 原生触条或 N4 Pro 整屏背景。
     错误处理：渲染异常按原样传播；缓存未命中会在当前线程生成一张图。
     副作用：仅保留进程内图片引用，不访问 ccusage、网络、文件或真实硬件。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, device_model: StreamDockModel = StreamDockModel.N4_PRO) -> None:
         """初始化空的基础面板图片缓存。
 
-        入参：无。
+        入参：`device_model` 决定额度和用量是四块触条图还是 Pro 连续面板。
         返回：无。
         错误处理：无。
         副作用：分配进程内字典和诊断计数器，不提前生成图像。
         """
 
+        self._device_model = device_model
         self._images: dict[tuple[object, ...], Any] = {}
         self._hits = 0
         self._misses = 0
@@ -769,6 +785,14 @@ class LogicalPanelImageCache:
             lambda: render_agent_deck_splash_touchscreen(appearance=appearance),
         )
 
+    def n4_static_background(self, appearance: DeckAppearanceSettings) -> Image.Image:
+        """缓存标准 N4 的纯色整屏底图；品牌内容仍由独立触条图块绘制。"""
+
+        return self._get_or_render(
+            ("n4_static_background", appearance_cache_key(appearance)),
+            lambda: render_n4_static_background(appearance),
+        )
+
     def quota_image(
         self,
         snapshot: CodexQuotaSnapshot,
@@ -780,7 +804,7 @@ class LogicalPanelImageCache:
 
         入参：`snapshot` 是 daemon 已确认的 quota 快照；`window` 是 `auto` 或稳定 window_id；
         ``appearance`` 是当前全局显示外观。
-        返回：800x480 quota 背景图。
+        返回：N4 原生额度触条或 Pro 800x480 背景图。
         错误处理：未知窗口或渲染异常按原语义传播。
         副作用：缓存未命中时生成并保存一张新图。
         """
@@ -791,13 +815,12 @@ class LogicalPanelImageCache:
             appearance_cache_key(appearance),
             *_quota_panel_fingerprint(snapshot),
         )
+        renderer = (
+            render_n4_quota_strip if self._device_model == StreamDockModel.N4
+            else render_quota_touchscreen
+        )
         return self._get_or_render(
-            key,
-            lambda: render_quota_touchscreen(
-                snapshot,
-                window=window,
-                appearance=appearance,
-            ),
+            key, lambda: renderer(snapshot, window=window, appearance=appearance),
         )
 
     def token_image(
@@ -811,7 +834,7 @@ class LogicalPanelImageCache:
 
         入参：`snapshot` 是 daemon 已确认的 ccusage 快照；`period` 是展示周期；
         ``appearance`` 是当前全局显示外观。
-        返回：带主指标、趋势和四项细则的 800x480 背景图。
+        返回：带主指标、趋势和四项细则的 N4 触条或 Pro 800x480 背景图。
         错误处理：缺少周期或渲染异常按原语义传播。
         副作用：缓存未命中时聚合现有 raw daily 并保存一张新图，不执行 ccusage。
         """
@@ -823,13 +846,12 @@ class LogicalPanelImageCache:
             _token_usage_period_fingerprint(snapshot),
             _token_usage_daily_fingerprint(snapshot),
         )
+        renderer = (
+            render_n4_token_strip if self._device_model == StreamDockModel.N4
+            else render_token_usage_touchscreen
+        )
         return self._get_or_render(
-            key,
-            lambda: render_token_usage_touchscreen(
-                snapshot,
-                period=period,
-                appearance=appearance,
-            ),
+            key, lambda: renderer(snapshot, period=period, appearance=appearance),
         )
 
     def prewarm_quota(
@@ -916,7 +938,7 @@ class LogicalPanelImageCache:
 class _DaemonRuntime:
     """Hold all process-local daemon state used by the HTTP handlers.
 
-    入参：`store` 是 normalized event reducer；`broker` 管理 pending approval；
+    入参：`device_model` 是本会话的设备型号；`store` 是事件 reducer；`broker` 管理 pending approval；
     `surface` 记录 fake render 帧；`selection` 保存当前 deck 选择；两个 id 集合分别
     记录已反映到 store 的 pending decision 和已同步终态的 decision；poller 字段保存
     Codex App state、quota 与真实 N4 Pro renderer 的最近一次同步状态；
@@ -926,6 +948,7 @@ class _DaemonRuntime:
     副作用：后续方法会修改这些内存对象；不会访问真实硬件、文件或网络。
     """
 
+    device_model: StreamDockModel
     store: AgentStateStore
     broker: DecisionBroker
     surface: FakeHardwareSurface
@@ -960,6 +983,7 @@ class _DaemonRuntime:
     hardware_key_surface_base_images: dict[int, Any]
     hardware_key_surface_images: dict[int, Any]
     hardware_key_surface_pending_images: dict[int, Any]
+    n4_strip_snapshot: tuple[int, Image.Image | None, dict[int, Image.Image]]
     streamdock_touch_tap_last_handled_monotonic: float | None
     streamdock_knob4_rotate_accumulator: int
     streamdock_input_event_count: int
@@ -1013,6 +1037,8 @@ class _DaemonRuntime:
     n4pro_last_applied_lighting: tuple[str, str | None, bool] | None
     n4pro_last_applied_led_brightness_percent: int | None
     n4pro_session_output_last_error: str | None
+    rotary_hud_text: str | None = None
+    rotary_hud_until_monotonic: float = 0.0
 
     def apply_event(self, event: NormalizedEvent) -> dict[str, Any]:
         """Apply an event, render the latest layout, and return response data.
@@ -1046,13 +1072,13 @@ class _DaemonRuntime:
 
         if self.key_layout is None:
             return KeyLayoutResponse(
-                device_profile="mirabox.n4pro",
+                device_profile=self.device_model.value,
                 source="default",
                 path=str(self.key_layout_path) if self.key_layout_path else None,
                 layout=default_n4pro_key_layout(),
             )
         return KeyLayoutResponse(
-            device_profile="mirabox.n4pro",
+            device_profile=self.device_model.value,
             source=self.key_layout_source or "runtime",
             path=str(self.key_layout_path) if self.key_layout_path else None,
             layout=self.key_layout,
@@ -1069,7 +1095,9 @@ class _DaemonRuntime:
         """
 
         if self.key_layout_path is not None:
-            save_n4pro_key_layout(layout, self.key_layout_path)
+            save_n4pro_key_layout(
+                layout, self.key_layout_path, device_profile=self.device_model.value,
+            )
             self.key_layout_source = "persisted"
             self.key_layout_last_error = None
         else:
@@ -1095,13 +1123,13 @@ class _DaemonRuntime:
 
         if self.rotary_layout is None:
             return RotaryLayoutResponse(
-                device_profile="mirabox.n4pro",
+                device_profile=self.device_model.value,
                 source="default",
                 path=str(self.rotary_layout_path) if self.rotary_layout_path else None,
                 layout=default_n4pro_rotary_layout(),
             )
         return RotaryLayoutResponse(
-            device_profile="mirabox.n4pro",
+            device_profile=self.device_model.value,
             source=self.rotary_layout_source or "runtime",
             path=str(self.rotary_layout_path) if self.rotary_layout_path else None,
             layout=self.rotary_layout,
@@ -1121,7 +1149,7 @@ class _DaemonRuntime:
         self.render_current_logical_panel_image()
         return {
             "rotary_layout": _dump_model(self.current_rotary_layout_response()),
-            "capabilities": _dump_model(get_device_profile("mirabox.n4pro")),
+            "capabilities": _dump_model(get_device_profile(self.device_model)),
             "logical_panel": _dump_model(self.logical_panel_selection),
             "render_count": self.surface.render_count,
         }
@@ -1136,6 +1164,7 @@ class _DaemonRuntime:
         """
 
         return PetsPanelSettingsResponse(
+            device_profile=self.device_model.value,
             source=self.pets_panel_settings_source,
             path=(
                 str(self.pets_panel_settings_path)
@@ -1162,6 +1191,7 @@ class _DaemonRuntime:
             save_n4pro_pets_panel_settings(
                 settings,
                 self.pets_panel_settings_path,
+                device_profile=self.device_model.value,
             )
         self.pets_panel_settings = settings
         self.pets_panel_settings_source = (
@@ -1269,7 +1299,9 @@ class _DaemonRuntime:
         """
 
         if self.rotary_layout_path is not None:
-            save_n4pro_rotary_layout(layout, self.rotary_layout_path)
+            save_n4pro_rotary_layout(
+                layout, self.rotary_layout_path, device_profile=self.device_model.value,
+            )
             source = "persisted"
         else:
             source = "runtime"
@@ -1291,9 +1323,13 @@ class _DaemonRuntime:
         """
 
         if self.key_layout_path is not None:
-            save_n4pro_key_layout(request.key_layout, self.key_layout_path)
+            save_n4pro_key_layout(
+                request.key_layout, self.key_layout_path, device_profile=self.device_model.value,
+            )
         if self.rotary_layout_path is not None:
-            save_n4pro_rotary_layout(request.rotary_layout, self.rotary_layout_path)
+            save_n4pro_rotary_layout(
+                request.rotary_layout, self.rotary_layout_path, device_profile=self.device_model.value,
+            )
         if (
             request.pets_panel_settings is not None
             and self.pets_panel_settings_path is not None
@@ -1301,6 +1337,7 @@ class _DaemonRuntime:
             save_n4pro_pets_panel_settings(
                 request.pets_panel_settings,
                 self.pets_panel_settings_path,
+                device_profile=self.device_model.value,
             )
         if (
             request.display_appearance is not None
@@ -1417,6 +1454,7 @@ class _DaemonRuntime:
                 focus_target=focus_target,
                 parent_session_id=parent_session_id,
                 is_child_agent=session.is_child_thread,
+                finished_turn=session.finished_turn,
             )
             changed = True
         if observation_scope != "local":
@@ -1763,6 +1801,69 @@ class _DaemonRuntime:
             "control_feedback": _dump_optional_model(self._active_control_feedback()),
         }
 
+    def _rotary_hud_label(self) -> str:
+        """返回当前面板选择对应的 8 字符内 HUD 标签。
+
+        入参：无；读取 `logical_panel_selection`。
+        返回：quota 用窗口 id、tokens 用周期名、其他用 active_kind 的大写标签。
+        错误处理：无；空值降级为 `PANEL`。
+        副作用：无；只读取内存状态。
+        """
+
+        selection = self.logical_panel_selection
+        kind = selection.active_kind.value
+        if kind == "quota" and selection.quota_window:
+            return str(selection.quota_window).upper()[:8] or "QUOTA"
+        if kind == "tokens" and selection.token_period:
+            return str(selection.token_period).upper()[:8] or "TOKENS"
+        return kind.upper()[:8] or "PANEL"
+
+    def _show_rotary_panel_hud(self) -> None:
+        """在未使用的按键上短暂显示面板切换结果。
+
+        普通 N4 无法在同一条 USB 连接内重绘触屏，因此旋钮切面板时用一张按键 HUD 提供视觉
+        反馈；提示音保留作为补充。
+
+        入参：无；读取当前 `logical_panel_selection`。
+        返回：无返回值。
+        错误处理：渲染或发布异常向上传播，由输入路由记录。
+        副作用：更新 HUD 文本与截止时间，立即发布一次按键图，并播放提示音。
+        """
+
+        self.rotary_hud_text = self._rotary_hud_label()
+        self.rotary_hud_until_monotonic = time.monotonic() + 2.0
+        _play_panel_cycle_feedback()
+        self.publish_hardware_key_surface_images(notify=True)
+
+    def _active_rotary_hud_text(self) -> str | None:
+        """返回仍然有效的 HUD 文本。
+
+        入参：无。
+        返回：未过期时返回文本；过期后清空并返回 None。
+        错误处理：无。
+        副作用：过期时重置实例字段。
+        """
+
+        text = self.rotary_hud_text
+        if not text or time.monotonic() >= self.rotary_hud_until_monotonic:
+            self.rotary_hud_text = None
+            return None
+        return text
+
+    def _rotary_hud_key_index(self, layout: LayoutPlan) -> int | None:
+        """选择承载旋钮 HUD 的物理按键编号。
+
+        入参：`layout` 是当前 renderer-neutral layout。
+        返回：第一个 `disabled` 或 `unassigned` 主键的 1-based 编号；没有空闲键时返回 None。
+        错误处理：无。
+        副作用：无；只读取 layout。
+        """
+
+        for key in layout.keys[:10]:
+            if key.kind in {"disabled", "unassigned"}:
+                return key.index + 1
+        return None
+
     def _apply_rotary_rotate_action(self, intent: RotaryInputIntent) -> dict[str, Any]:
         """执行一条旋转通道 action，并为连续值创建短暂 HUD。
 
@@ -1787,6 +1888,7 @@ class _DaemonRuntime:
                 pets_enabled=self.codex_pet.enabled,
             )
             self.render_current_logical_panel_image()
+            self._show_rotary_panel_hud()
             return {
                 "status": "cycled",
                 "ok": True,
@@ -1805,6 +1907,8 @@ class _DaemonRuntime:
                 available_quota_windows=self._available_quota_windows(),
             )
             self.render_current_logical_panel_image()
+            if before != self.logical_panel_selection:
+                self._show_rotary_panel_hud()
             return {
                 "status": "noop" if before == self.logical_panel_selection else "cycled",
                 "ok": True,
@@ -1825,7 +1929,11 @@ class _DaemonRuntime:
             return self._record_system_control_result(result, label="Display brightness")
         if action == RotaryRotateAction.ADJUST_DECK_DISPLAY_BRIGHTNESS:
             layout = self.current_rotary_layout_response().layout
-            updated_value = max(0, min(100, layout.console_brightness_percent + 2 * direction))
+            # 旋钮每格 5%：2% 在真机上几乎无法察觉，用户会误以为旋钮失效。
+            updated_value = max(
+                0,
+                min(100, layout.console_brightness_percent + 5 * direction),
+            )
             self._store_rotary_layout(
                 layout.model_copy(update={"console_brightness_percent": updated_value})
             )
@@ -1969,7 +2077,9 @@ class _DaemonRuntime:
             layout.lighting.color,
             layout.lighting.breathe,
         )
-        if self.n4pro_last_applied_lighting != desired_lighting:
+        light = get_device_profile(self.device_model).light
+        supports_led = light is not None and light.has_rgb_led
+        if supports_led and self.n4pro_last_applied_lighting != desired_lighting:
             error = _set_n4pro_group_lighting(device, *desired_lighting)
             if error is None:
                 self.n4pro_last_applied_lighting = desired_lighting
@@ -1980,7 +2090,7 @@ class _DaemonRuntime:
             mode=layout.lighting.mode.value,
             breathe=layout.lighting.breathe,
         )
-        if self.n4pro_last_applied_led_brightness_percent != desired_led_brightness:
+        if supports_led and self.n4pro_last_applied_led_brightness_percent != desired_led_brightness:
             error = _set_n4pro_group_led_brightness(device, desired_led_brightness)
             if error is None:
                 self.n4pro_last_applied_led_brightness_percent = desired_led_brightness
@@ -2084,7 +2194,11 @@ class _DaemonRuntime:
                 "rotary_intent": None,
             }
 
-        panel_event = panel_event_from_streamdock_input_event(event)
+        panel_event = (
+            PanelInputEvent.TOUCH_TAP
+            if self.device_model == StreamDockModel.N4 and isinstance(event, N4StripTap)
+            else panel_event_from_streamdock_input_event(event)
+        )
         if panel_event is None:
             layout = self.render_current()
             interaction_intent = interaction_intent_from_streamdock_input_event(
@@ -2464,6 +2578,14 @@ class _DaemonRuntime:
         key_images.update(
             self.codex_pet.app_overlay_key_sources(app_overlay_indexes)
         )
+        hud_text = self._active_rotary_hud_text()
+        if hud_text is not None:
+            hud_index = self._rotary_hud_key_index(resolved_layout)
+            if hud_index is not None:
+                key_images[hud_index] = render_panel_hud_key_image(
+                    hud_text,
+                    appearance=self.display_appearance,
+                )
         changed_images = _changed_hardware_key_image_sources(
             self.hardware_key_surface_images,
             key_images,
@@ -2491,7 +2613,28 @@ class _DaemonRuntime:
         """
 
         self._refresh_dynamic_codex_pet_key_images()
-        return self.hardware_key_surface_revision, dict(self.hardware_key_surface_images)
+        images = dict(self.hardware_key_surface_images)
+        if self.device_model == StreamDockModel.N4:
+            strip_revision, strip_images = self.current_n4_strip_images()
+            return self.hardware_key_surface_revision + strip_revision, images | strip_images
+        return self.hardware_key_surface_revision, images
+
+    def current_n4_strip_images(self) -> tuple[int, dict[int, Image.Image]]:
+        """投影最新面板到 N4 触条，避免并发完成的旧帧覆盖新帧。"""
+
+        panel_revision, panel = self.current_hardware_background()
+        with self.logical_panel_render_lock:
+            revision, previous_panel, images = self.n4_strip_snapshot
+            if panel_revision <= revision or not isinstance(panel, Image.Image):
+                return revision, images
+            if panel is not previous_panel:
+                region = panel
+                if panel.size != N4_STRIP_SIZE:
+                    viewport = N4PRO_LOGICAL_PANEL_VIEWPORT
+                    region = panel.crop((viewport.left, viewport.top, viewport.right, viewport.bottom))
+                images = split_n4_strip(region, appearance=self.display_appearance)
+            self.n4_strip_snapshot = (panel_revision, panel, images)
+            return panel_revision, images
 
     def _refresh_dynamic_codex_pet_key_images(self) -> None:
         """在现有硬件 tick 中把配置的宠物 Key 切到当前预渲染 Path。
@@ -2524,6 +2667,21 @@ class _DaemonRuntime:
         images.update(
             self.codex_pet.app_overlay_key_sources(app_overlay_indexes)
         )
+        hud_text = self._active_rotary_hud_text()
+        if hud_text is not None:
+            hud_slot = next(
+                (
+                    binding.index + 1
+                    for binding in layout.sorted_keys()
+                    if binding.kind.value in {"disabled", "unassigned"}
+                ),
+                None,
+            )
+            if hud_slot is not None:
+                images[hud_slot] = render_panel_hud_key_image(
+                    hud_text,
+                    appearance=self.display_appearance,
+                )
         changed = _changed_hardware_key_image_sources(
             self.hardware_key_surface_images,
             images,
@@ -2632,6 +2790,8 @@ class _DaemonRuntime:
             "accumulated": accumulated,
             "knob4_rotate_accumulator": self.streamdock_knob4_rotate_accumulator,
         }
+        if isinstance(event, N4StripTap):
+            snapshot["strip_block"] = event.block
         self.streamdock_last_input_event = snapshot
         _append_bounded(
             self.streamdock_recent_input_events,
@@ -2763,14 +2923,15 @@ class _DaemonRuntime:
 
         feedback = None if decision is not None else self._active_control_feedback()
         if feedback is not None:
-            return (
-                render_control_feedback_touchscreen(
+            if self.device_model == StreamDockModel.N4 and base_image.size == N4_STRIP_SIZE:
+                image = render_n4_strip_feedback(base_image, feedback)
+            else:
+                image = render_control_feedback_touchscreen(
                     feedback,
                     base_image=base_image,
                     viewport=N4PRO_LOGICAL_PANEL_VIEWPORT,
-                ),
-                f"control_feedback:{feedback.kind.value}",
-            )
+                )
+            return image, f"control_feedback:{feedback.kind.value}"
         return base_image, base_source
 
     def effective_logical_panel_kind(self) -> PanelKind:
@@ -2840,7 +3001,7 @@ class _DaemonRuntime:
         """返回真实 renderer 可安全读取的最新 logical panel 背景 revision。
 
         入参：无；读取 daemon 已缓存的 fake touchscreen image。
-        返回：单调递增 revision 和当前 800x480 Pillow 图像；当短暂 HUD 已过期但缓存仍是反馈图时，
+        返回：单调递增 revision 和当前触条或背景图像；当短暂 HUD 已过期但缓存仍是反馈图时，
         会先重绘基础 panel，再返回新的 revision。
         错误处理：基础 panel 不可构建时返回现有缓存或 None，不直接访问 SDK。
         副作用：HUD 过期时更新 fake surface 缓存和 revision；不创建硬件会话。
@@ -3095,6 +3256,9 @@ class _DaemonRuntime:
         """
 
         layout = self.render_current()
+        if self.device_model == StreamDockModel.N4 and self.streamdock_n4pro_renderer_result is None:
+            self.current_n4_strip_images()
+        strip_revision, _, strip_images = self.n4_strip_snapshot
         return {
             "agents": [_dump_model(state) for state in self.store.snapshot()],
             "decisions": [_dump_model(decision) for decision in self.broker.pending()],
@@ -3106,7 +3270,16 @@ class _DaemonRuntime:
             "display_appearance": _dump_model(
                 self.current_display_appearance_response()
             ),
-            "hardware_capabilities": _dump_model(get_device_profile("mirabox.n4pro")),
+            "hardware_capabilities": _dump_model(get_device_profile(self.device_model)),
+            "hardware_preview": {
+                "key_revision": self.hardware_key_surface_revision,
+                "keys": sorted(self.hardware_key_surface_images),
+                "strip_revision": strip_revision,
+                "strip_blocks": [
+                    block for block, key in enumerate(N4_SECONDARY_KEYS, start=1)
+                    if key in strip_images
+                ],
+            },
             "keyboard_shortcuts": self.keyboard_shortcut_diagnostics(),
             "render_count": self.surface.render_count,
             "pollers": {
@@ -3209,6 +3382,7 @@ class _DaemonRuntime:
             "rotary": {
                 "last_intent": _dump_optional_model(self.last_rotary_input),
                 "last_action": self.last_rotary_action,
+                "hud_text": self.rotary_hud_text,
                 "system_display_targets": [
                     _dump_model(target)
                     for target in self.system_control_executor.list_display_targets()
@@ -3395,13 +3569,14 @@ def _build_default_n4pro_renderer_sink(
     """
 
     animator = StreamDockN4ProPersistentAnimator(
-        input_callback=lambda _device, event: runtime.apply_streamdock_input_event(event)
+        input_callback=lambda _device, event: runtime.apply_streamdock_input_event(event),
+        target_model=runtime.device_model,
     )
     setter = getattr(animator, "set_session_output_callback", None)
     if callable(setter):
         setter(runtime.apply_n4pro_session_outputs)
     background_setter = getattr(animator, "set_background_update_provider", None)
-    if callable(background_setter):
+    if callable(background_setter) and runtime.device_model == StreamDockModel.N4_PRO:
         background_setter(runtime.current_hardware_background)
     key_image_setter = getattr(animator, "set_key_image_update_provider", None)
     if callable(key_image_setter):
@@ -3415,6 +3590,8 @@ def _build_default_n4pro_renderer_sink(
 def create_app(
     *,
     poller_config: DaemonPollerConfig | None = None,
+    device_model: StreamDockModel = StreamDockModel.N4_PRO,
+    peer_device_port: int | None = None,
     codex_app_state_event_reader: CodexAppStateEventReader = build_codex_app_state_events,
     codex_app_active_sessions_reader: CodexAppActiveSessionsReader = read_codex_app_active_sessions,
     codex_remote_ssh_hosts_reader: CodexRemoteSshHostsReader = (
@@ -3461,6 +3638,8 @@ def create_app(
     与 cache path 控制仅在 remote_config 策略下读取 custom manifest/图集的受限 SFTP 镜像；
     `codex_quota_reader` 是可注入 reader，生产默认读取真实本机 Codex quota；
     `codex_token_usage_reader` 是可注入 reader，生产默认通过 ccusage 读取 Codex token usage；
+    `device_model` 决定能力、持久化 envelope 和 renderer 目标；
+    `peer_device_port` 是另一个型号的本机配置页端口；缺省时隐藏切换入口。
     `quota_touchscreen_sink` 是 quota-only 真实硬件触屏下发函数，仅在配置启用时调用；
     `streamdock_n4pro_renderer_sink` 是统一背景+按钮真实硬件下发函数，测试可替换；为空时
     使用 daemon 专用 persistent sink，避免每轮渲染都 close/open N4 Pro；
@@ -3546,7 +3725,7 @@ def create_app(
     if pets_panel_settings_path is not None:
         try:
             persisted_pets_settings = load_n4pro_pets_panel_settings(
-                pets_panel_settings_path
+                pets_panel_settings_path, device_profile=device_model.value
             )
             if persisted_pets_settings is not None:
                 initial_pets_panel_settings = persisted_pets_settings
@@ -3595,17 +3774,24 @@ def create_app(
     key_layout_last_error: str | None = None
     if key_layout_path is not None:
         try:
-            initial_key_layout = load_n4pro_key_layout(key_layout_path)
+            initial_key_layout = load_n4pro_key_layout(
+                key_layout_path, device_profile=device_model.value,
+            )
             if initial_key_layout is not None:
                 initial_key_layout_source = "persisted"
         except KeyLayoutStoreError as exc:
             key_layout_last_error = str(exc)
+    if initial_key_layout is None and device_model == StreamDockModel.N4:
+        initial_key_layout = default_n4_key_layout()
+        initial_key_layout_source = "default"
     initial_rotary_layout: N4ProRotaryLayout | None = None
     initial_rotary_layout_source: str | None = None
     rotary_layout_last_error: str | None = None
     if rotary_layout_path is not None:
         try:
-            initial_rotary_layout = load_n4pro_rotary_layout(rotary_layout_path)
+            initial_rotary_layout = load_n4pro_rotary_layout(
+                rotary_layout_path, device_profile=device_model.value,
+            )
             if initial_rotary_layout is not None:
                 initial_rotary_layout_source = "persisted"
         except RotaryLayoutStoreError as exc:
@@ -3622,6 +3808,7 @@ def create_app(
         except QuotaPresentationStoreError as exc:
             quota_presentation_last_error = str(exc)
     runtime = _DaemonRuntime(
+        device_model=device_model,
         store=AgentStateStore(),
         broker=DecisionBroker(),
         surface=FakeHardwareSurface(),
@@ -3664,6 +3851,7 @@ def create_app(
         hardware_key_surface_base_images={},
         hardware_key_surface_images={},
         hardware_key_surface_pending_images={},
+        n4_strip_snapshot=(0, None, {}),
         streamdock_touch_tap_last_handled_monotonic=None,
         streamdock_knob4_rotate_accumulator=0,
         streamdock_input_event_count=0,
@@ -3692,7 +3880,7 @@ def create_app(
         shortcut_icon_store=shortcut_icon_store,
         shortcut_key_image_cache=ShortcutKeyImageCache(),
         status_key_image_cache=StatusKeyImageCache(),
-        logical_panel_image_cache=LogicalPanelImageCache(),
+        logical_panel_image_cache=LogicalPanelImageCache(device_model),
         streamdock_quota_touchscreen_result=None,
         streamdock_n4pro_renderer_result=None,
         streamdock_n4pro_renderer_updated_at=None,
@@ -3736,7 +3924,10 @@ def create_app(
         """
 
         tasks: list[asyncio.Task[None]] = []
-        if resolved_poller_config.streamdock_n4pro_renderer_enabled:
+        if (
+            resolved_poller_config.streamdock_n4pro_renderer_enabled
+            and device_model == StreamDockModel.N4_PRO
+        ):
             await _render_streamdock_n4pro_visible_splash(
                 visible_splash_touchscreen_sink,
             )
@@ -3854,7 +4045,10 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await task
             try:
-                if resolved_poller_config.streamdock_n4pro_renderer_enabled:
+                if (
+                    resolved_poller_config.streamdock_n4pro_renderer_enabled
+                    and device_model == StreamDockModel.N4_PRO
+                ):
                     await _render_streamdock_n4pro_visible_splash(
                         visible_splash_touchscreen_sink,
                     )
@@ -3889,7 +4083,7 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def get_web_index() -> HTMLResponse:
-        """Return the local N4 Pro configuration GUI shell.
+        """返回当前型号的本地设备配置页面。
 
         入参：无。
         返回：随包分发的单页 HTML，作为本地 daemon 的默认浏览器入口。
@@ -3899,7 +4093,21 @@ def create_app(
 
         if not _WEB_INDEX_PATH.is_file():
             raise HTTPException(status_code=404, detail="web UI is not packaged")
-        return HTMLResponse(_WEB_INDEX_PATH.read_text(encoding="utf-8"))
+        html = _WEB_INDEX_PATH.read_text(encoding="utf-8")
+        if device_model == StreamDockModel.N4:
+            html = (
+                html.replace("<title>Agent Deck · N4 Pro</title>", "<title>Agent Deck · N4</title>")
+                .replace('data-device-profile="mirabox.n4pro"', 'data-device-profile="mirabox.n4"')
+                .replace('id="deviceLabel" class="device-label">N4 Pro', 'id="deviceLabel" class="device-label">N4')
+            )
+        if peer_device_port is not None and 1024 <= peer_device_port <= 65535:
+            peer_name = "N4 Pro" if device_model == StreamDockModel.N4 else "N4"
+            html = html.replace(
+                '<a id="peerDeviceLink" hidden></a>',
+                f'<a id="peerDeviceLink" href="http://127.0.0.1:{peer_device_port}/">'
+                f'切换到 {peer_name}</a>',
+            )
+        return HTMLResponse(html)
 
     @app.get("/assets/{asset_name}")
     async def get_packaged_asset(asset_name: str) -> FileResponse:
@@ -3947,6 +4155,67 @@ def create_app(
             raise HTTPException(status_code=404, detail="web asset is not packaged")
         return FileResponse(asset_path)
 
+    @app.get("/ui/hardware-preview/key/{key_number}.png")
+    async def get_hardware_key_preview(key_number: int) -> Response:
+        """返回已应用配置中的逻辑键图；只读相同的渲染输入，不访问 USB。"""
+
+        if not 1 <= key_number <= 10:
+            raise HTTPException(status_code=404, detail="unknown main key")
+        image = runtime.hardware_key_surface_images.get(key_number)
+        try:
+            if isinstance(image, Path):
+                with Image.open(image) as source:
+                    image = source.convert("RGBA")
+            if not isinstance(image, Image.Image):
+                raise HTTPException(status_code=404, detail="no applied key image")
+            output = BytesIO()
+            image.save(output, format="PNG")
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="no applied key image") from exc
+        return Response(
+            content=output.getvalue(),
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=60"},
+        )
+
+    @app.get("/ui/hardware-preview/strip/{block}.png")
+    async def get_n4_strip_preview(block: int) -> Response:
+        """返回 N4 对应的实际渲染输入；预览模式也可生成，无硬件写入。"""
+
+        if runtime.device_model != StreamDockModel.N4 or not 1 <= block <= len(N4_SECONDARY_KEYS):
+            raise HTTPException(status_code=404, detail="unknown strip block")
+        _, _, images = runtime.n4_strip_snapshot
+        if not images:
+            _, images = runtime.current_n4_strip_images()
+        image = images.get(N4_SECONDARY_KEYS[block - 1])
+        if image is None:
+            raise HTTPException(status_code=404, detail="no strip image")
+        output = BytesIO()
+        image.save(output, format="PNG")
+        return Response(content=output.getvalue(), media_type="image/png",
+                        headers={"Cache-Control": "private, max-age=60"})
+
+    @app.get("/ui/hardware-preview/strip.png")
+    async def get_n4_strip_frame() -> Response:
+        """从同一 renderer 快照拼合四块，避免浏览器混入不同时刻的宠物帧。"""
+
+        if runtime.device_model != StreamDockModel.N4:
+            raise HTTPException(status_code=404, detail="unknown strip")
+        _, _, images = runtime.n4_strip_snapshot
+        if not images:
+            _, images = runtime.current_n4_strip_images()
+        try:
+            preview = join_n4_strip(images)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="no strip image") from exc
+        output = BytesIO()
+        preview.save(output, format="PNG")
+        return Response(
+            content=output.getvalue(),
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/ui/key-layout")
     async def get_key_layout() -> dict[str, Any]:
         """Return the N4 Pro key layout currently edited by the local GUI.
@@ -3983,7 +4252,7 @@ def create_app(
 
         rotary = runtime.current_rotary_layout_response().layout
         return {
-            "device_profile": _dump_model(get_device_profile("mirabox.n4pro")),
+            "device_profile": _dump_model(get_device_profile(runtime.device_model)),
             "keyboard_shortcuts": _dump_model(
                 runtime.keyboard_shortcut_scheduler.capability()
             ),
@@ -4735,10 +5004,17 @@ async def _render_streamdock_n4pro_once(
 
     rendered_at = datetime.now(UTC)
     try:
-        panel_background = runtime.build_current_logical_panel_background()
-        if panel_background is None:
-            return
-        background, _source = panel_background
+        if runtime.device_model == StreamDockModel.N4:
+            # N4 的整屏在同次 USB 连接只可靠写入一次。
+            # 只写纯色底图，品牌与所有动态内容都由四个触条图块绘制。
+            background = runtime.logical_panel_image_cache.n4_static_background(
+                appearance=runtime.display_appearance,
+            )
+        else:
+            panel_background = runtime.build_current_logical_panel_background()
+            if panel_background is None:
+                return
+            background, _source = panel_background
         layout = runtime.render_current()
         key_frame_paths = _key_frame_paths_from_layout(
             layout,
@@ -4750,6 +5026,9 @@ async def _render_streamdock_n4pro_once(
             layout,
             notify=False,
         )
+        if runtime.device_model == StreamDockModel.N4:
+            _, strip_images = runtime.current_n4_strip_images()
+            key_images = key_images | strip_images
         result = await _run_tracked_sync_worker(
             renderer_sink,
             background_image=background,
@@ -4923,17 +5202,27 @@ def _key_images_from_layout(
                     appearance=appearance,
                 )
             )
-        if key.kind == "quota_status" and quota_snapshot is not None:
-            key_images[key.index + 1] = resolved_status_key_cache.quota_image(
-                quota_snapshot,
-                window=key.payload.get("quota_window"),
-                appearance=appearance,
+        if key.kind == "quota_status":
+            # 数据源暂不可用时也必须给出一张占位图，否则硬件上是纯黑按键，
+            # 用户无法区分“未配置”和“暂时没有 quota 数据”。
+            key_images[key.index + 1] = (
+                resolved_status_key_cache.quota_image(
+                    quota_snapshot,
+                    window=key.payload.get("quota_window"),
+                    appearance=appearance,
+                )
+                if quota_snapshot is not None
+                else render_unavailable_status_key_image(appearance=appearance)
             )
-        if key.kind == "usage_summary" and token_usage_snapshot is not None:
-            key_images[key.index + 1] = resolved_status_key_cache.usage_image(
-                token_usage_snapshot,
-                period=key.payload.get("usage_period"),
-                appearance=appearance,
+        if key.kind == "usage_summary":
+            key_images[key.index + 1] = (
+                resolved_status_key_cache.usage_image(
+                    token_usage_snapshot,
+                    period=key.payload.get("usage_period"),
+                    appearance=appearance,
+                )
+                if token_usage_snapshot is not None
+                else render_unavailable_status_key_image(appearance=appearance)
             )
     return key_images
 
@@ -5758,6 +6047,37 @@ def _dump_optional_model(model: BaseModel | None) -> dict[str, Any] | None:
     if model is None:
         return None
     return _dump_model(model)
+
+
+_PANEL_CYCLE_FEEDBACK_SOUND = "/System/Library/Sounds/Tink.aiff"
+"""面板切换提示音路径；普通 N4 的触屏无法在同一次 USB 连接内重绘面板，用它提供可感知反馈。"""
+
+_panel_cycle_feedback_last_at = 0.0
+"""上一次面板切换提示音的 monotonic 时间，用于限制连续旋钮输入的播放频率。"""
+
+
+def _play_panel_cycle_feedback() -> None:
+    """播放一次面板切换提示音。
+
+    入参：无；使用固定系统音效路径，不读取用户输入、不拼接参数、不经过 shell。
+    返回：无返回值。
+    错误处理：`afplay` 缺失或启动失败时静默忽略，绝不影响旋钮动作。
+    副作用：异步启动一个短生命周期的 `afplay` 进程；120 毫秒内重复调用会被合并。
+    """
+
+    global _panel_cycle_feedback_last_at
+    now = time.monotonic()
+    if now - _panel_cycle_feedback_last_at < 0.12:
+        return
+    _panel_cycle_feedback_last_at = now
+    try:
+        subprocess.Popen(
+            ["/usr/bin/afplay", _PANEL_CYCLE_FEEDBACK_SOUND],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return
 
 
 def _set_n4pro_brightness(device: object, percent: int) -> str | None:

@@ -1,7 +1,7 @@
-"""StreamDock N4 Pro 多 surface 统一 writer 的单元测试。
+"""StreamDock N4/N4 Pro 多 surface 统一 writer 的单元测试。
 
 这些测试只使用 fake manager/device 验证调用顺序、临时图片处理和错误路径，不访问真实
-N4 Pro、不加载官方 SDK、不启动 daemon，也不写用户配置。真实硬件 smoke 只能作为显式手动步骤。
+N4/N4 Pro、不加载官方 SDK、不启动 daemon，也不写用户配置。真实硬件 smoke 只能作为显式手动步骤。
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ class FakeN4ProUnifiedDevice:
     错误处理：本 fake 默认不抛异常。
     副作用：把方法调用记录到 `calls`，不访问硬件。
     """
+
+    vendor_id = 0x5548
+    product_id = 0x1008
 
     def __init__(
         self,
@@ -222,6 +225,9 @@ class FakeOtherUnifiedDevice(FakeN4ProUnifiedDevice):
     副作用：仅记录调用。
     """
 
+    vendor_id = 0x1234
+    product_id = 0x5678
+
 
 class FakeHandshakeN4ProUnifiedDevice(FakeN4ProUnifiedDevice):
     """提供可配置握手结果的 N4 Pro fake。
@@ -299,6 +305,94 @@ class FakeUnifiedManager:
 
         self.enumerate_count += 1
         return self.devices
+
+
+class FakeN4Device:
+    """测试用普通 N4 fake，故意只提供触屏背景 API。
+
+    入参：无；实例固定返回成功结果并记录调用顺序。
+    返回：提供 N4 writer 所需的最小 open/init、背景、按键、refresh、close 接口。
+    错误处理：不抛出业务异常。
+    副作用：只修改内存调用列表，不访问硬件或文件。
+    """
+
+    vendor_id = 0x6602
+    product_id = 0x1001
+
+    def __init__(self) -> None:
+        """初始化 N4 fake 的内存状态。"""
+
+        self.path = "n4-path"
+        self.calls: list[tuple[str, object | None]] = []
+
+    def open(self) -> bool:
+        """记录并成功打开 fake 设备。"""
+
+        self.calls.append(("open", None))
+        return True
+
+    def init(self) -> None:
+        """记录 fake 初始化。"""
+
+        self.calls.append(("init", None))
+
+    def set_touchscreen_image(self, path: str) -> int:
+        """记录 N4 的 legacy touchscreen background 写入。"""
+
+        self.calls.append(("set_touchscreen_image", path))
+        return 0
+
+    def set_key_image(self, key: int, path: str) -> int:
+        """记录 N4 按键图写入。"""
+
+        self.calls.append(("set_key_image", key))
+        return 0
+
+    def refresh(self) -> int:
+        """记录 fake 刷新。"""
+
+        self.calls.append(("refresh", None))
+        return 0
+
+    def close(self, notify: bool = True) -> None:
+        """记录 fake 关闭。"""
+
+        self.calls.append(("close", notify))
+
+    def getPath(self) -> str:
+        """返回 fake 的稳定设备路径。"""
+
+        return self.path
+
+
+def test_n4_falls_back_to_touchscreen_background_in_unified_session(
+    tmp_path: Path,
+) -> None:
+    """验证普通 N4 在同一会话中使用 touchscreen background 回退路径。
+
+    入参：`tmp_path` 提供 writer 临时文件目录。
+    返回：无返回值；断言通过表示 N4 背景和按键写入顺序与 N4 Pro 一致。
+    错误处理：选择错误设备、调用顺序错误或结果失败时由 pytest 报告。
+    副作用：只操作 fake 设备并写入 pytest 临时目录。
+    """
+
+    device = FakeN4Device()
+    result = render_images_to_n4pro(
+        background_image=Image.new("RGB", (800, 480), (1, 2, 3)),
+        key_images={1: Image.new("RGB", (112, 112), (4, 5, 6))},
+        manager=FakeUnifiedManager([device]),
+        temp_dir=tmp_path,
+    )
+
+    assert result.ok is True
+    assert [name for name, _ in device.calls] == [
+        "open",
+        "init",
+        "set_touchscreen_image",
+        "set_key_image",
+        "refresh",
+        "close",
+    ]
 
 
 def test_render_images_to_n4pro_writes_background_and_keys_once(
@@ -1329,6 +1423,302 @@ def test_persistent_animator_reuses_open_device_between_calls(
     animator.close()
 
     assert device.calls[-1] == ("close", False)
+
+
+def test_persistent_animator_reuses_plain_n4_session_when_enumerated_path_changes(
+    tmp_path: Path,
+) -> None:
+    """普通 N4 的动态 DevSrvsID 变化不应触发 persistent 会话重连。
+
+    入参：`tmp_path` 提供临时背景目录；第二轮 manager 返回不同 path 的 N4 wrapper。
+    返回：无返回值；断言通过表示当前可写 N4 会话继续负责后续画面写入。
+    错误处理：若误按 path 变化 close/open，断言会失败。
+    副作用：只操作 fake device 和 pytest 临时文件，不访问真实 N4。
+    """
+
+    active = FakeN4Device()
+    replacement = FakeN4Device()
+    active.path = "DevSrvsID:active"
+    replacement.path = "DevSrvsID:reenumerated"
+    manager = FakeUnifiedManager([active])
+    animator = StreamDockN4ProPersistentAnimator(
+        manager=manager,
+        temp_dir=tmp_path,
+        sleep=lambda _: None,
+    )
+    background = Image.new("RGB", (800, 480), (1, 2, 3))
+
+    first = animator(
+        background_image=background,
+        key_frame_paths={},
+        duration_seconds=0.01,
+        fps=1,
+    )
+    manager.devices = [replacement]
+    second = animator(
+        background_image=background,
+        key_frame_paths={},
+        duration_seconds=0.01,
+        fps=1,
+    )
+
+    assert first.ok is True
+    assert second.ok is True
+    assert [name for name, _ in active.calls].count("open") == 1
+    assert [name for name, _ in active.calls].count("init") == 1
+    assert replacement.calls == []
+
+    animator.close()
+
+
+def test_persistent_animator_does_not_repeat_plain_n4_background_without_revision(
+    tmp_path: Path,
+) -> None:
+    """普通 N4 同一会话在背景未变化时不应重复发送整屏 legacy stream。
+
+    入参：`tmp_path` 提供临时背景目录；fake manager 只返回一个普通 N4。
+    返回：无返回值；断言通过表示第二轮只刷新现有会话，不重复写背景。
+    错误处理：重复背景写入或意外重连时由 pytest 报告。
+    副作用：只操作 fake device 和 pytest 临时文件，不访问真实 N4。
+    """
+
+    device = FakeN4Device()
+    animator = StreamDockN4ProPersistentAnimator(
+        manager=FakeUnifiedManager([device]),
+        temp_dir=tmp_path,
+        sleep=lambda _: None,
+    )
+    background = Image.new("RGB", (800, 480), (1, 2, 3))
+
+    first = animator(
+        background_image=background,
+        key_frame_paths={},
+        duration_seconds=0.01,
+        fps=1,
+    )
+    second = animator(
+        background_image=background,
+        key_frame_paths={},
+        duration_seconds=0.01,
+        fps=1,
+    )
+
+    assert first.ok is True
+    assert second.ok is True
+    assert [name for name, _ in device.calls].count("set_touchscreen_image") == 1
+    assert [name for name, _ in device.calls].count("open") == 1
+    assert [name for name, _ in device.calls].count("init") == 1
+
+    animator.close()
+
+
+def test_persistent_animator_limits_plain_n4_background_to_once_per_session(
+    tmp_path: Path,
+) -> None:
+    """普通 N4 每次会话只写一次整屏 background，但静态键图必须持续重发。
+
+    入参：`tmp_path` 提供临时图片目录；背景 provider 在两轮之间只改变 revision，
+    静态 key provider 保持同一 revision。
+    返回：无；断言通过表示第二次会话不再尝试失败的整屏写入，而 key 1 仍被重写。
+    错误处理：若仍为中段 background 重写或漏写 key 1，断言会失败。
+    副作用：只操作 fake 设备和 pytest 临时图片，不访问真实 N4。
+    """
+
+    device = FakeN4Device()
+    background = Image.new("RGB", (800, 480), (1, 2, 3))
+    updated_background = Image.new("RGB", (800, 480), (4, 5, 6))
+    key_image = Image.new("RGB", (112, 112), (7, 8, 9))
+    background_state: list[tuple[int, Image.Image]] = [(1, background)]
+    animator = StreamDockN4ProPersistentAnimator(
+        manager=FakeUnifiedManager([device]),
+        temp_dir=tmp_path,
+        sleep=lambda _: None,
+    )
+    animator.set_background_update_provider(lambda: background_state[0])
+    animator.set_key_image_update_provider(lambda: (1, {1: key_image}))
+
+    first = animator(
+        background_image=background,
+        key_frame_paths={},
+        duration_seconds=0.01,
+        fps=1,
+    )
+    background_state[0] = (2, updated_background)
+    second = animator(
+        background_image=updated_background,
+        key_frame_paths={},
+        duration_seconds=0.01,
+        fps=1,
+    )
+
+    assert first.ok is True
+    assert second.ok is True
+    # 真机确认普通 N4 一次会话只可靠接受一次整屏 background，重复写入返回 83886849。
+    assert [name for name, _ in device.calls].count("set_touchscreen_image") == 1
+    assert [entry for entry in device.calls if entry == ("set_key_image", 1)] == [
+        ("set_key_image", 1),
+        ("set_key_image", 1),
+    ]
+
+    animator.close()
+
+
+def test_plain_n4_disconnect_releases_stale_session_and_opens_new_instance(tmp_path):
+    """模拟 SDK 写入仍成功但已失去旧 HID 实例，验证重连不写 N4 Pro。"""
+
+    from agent_deck.hardware.streamdock_devices import StreamDockModel
+
+    first = FakeN4Device()
+    replacement = FakeN4Device()
+    replacement.path = "new-instance"
+    pro = FakeN4ProUnifiedDevice()
+    manager = FakeUnifiedManager([pro, first])
+    visible = {first.path}
+    animator = StreamDockN4ProPersistentAnimator(
+        manager=manager,
+        target_model=StreamDockModel.N4,
+        temp_dir=tmp_path,
+        read_session_presence=lambda path: path in visible,
+    )
+    arguments = dict(
+        background_image=None, key_images={1: Image.new("RGB", (112, 112))},
+        key_frame_paths={}, duration_seconds=0.01, fps=1,
+    )
+    assert animator(**arguments).ok
+    visible.clear()
+    manager.devices = [pro]
+    assert not animator(**arguments).ok
+    assert ("close", False) in first.calls
+
+    visible.add(replacement.path)
+    manager.devices = [pro, replacement]
+    result = animator(**arguments)
+    assert result.ok and result.path == replacement.path
+    assert result.timing_seconds["device_reconnect_count"] == 1
+    assert ("init", None) in replacement.calls
+    assert ("open", None) not in pro.calls
+    animator.close()
+
+
+def test_persistent_animator_skips_plain_n4_panel_update_instead_of_reconnecting(
+    tmp_path: Path,
+) -> None:
+    """普通 N4 的面板内容变化必须跳过，不能让渲染器重建会话。
+
+    真机确认普通 N4 在同一个 USB 连接周期内只接受一次整屏 background；close/open 重建
+    也不会重绘，反而可能把触屏留在黑屏状态。因此这里断言不重建、不重写，只记录诊断。
+
+    入参：`tmp_path` 提供临时图片目录；背景 provider 在第二轮改变 revision 和像素内容。
+    返回：无；断言通过表示只写一次背景、只 open 一次，且诊断可见。
+    错误处理：若发生重建或二次写入，断言会失败。
+    副作用：只操作 fake 设备和 pytest 临时图片，不访问真实 N4。
+    """
+
+    device = FakeN4Device()
+    background = Image.new("RGB", (800, 480), (1, 2, 3))
+    updated_background = Image.new("RGB", (800, 480), (4, 5, 6))
+    key_image = Image.new("RGB", (112, 112), (7, 8, 9))
+    background_state: list[tuple[int, Image.Image]] = [(1, background)]
+    animator = StreamDockN4ProPersistentAnimator(
+        manager=FakeUnifiedManager([device]),
+        temp_dir=tmp_path,
+        sleep=lambda _: None,
+    )
+    animator.set_background_update_provider(lambda: background_state[0])
+    animator.set_key_image_update_provider(lambda: (1, {1: key_image}))
+
+    for _ in range(2):
+        result = animator(
+            background_image=background,
+            key_frame_paths={},
+            key_images={1: key_image},
+            duration_seconds=0.01,
+            fps=1,
+        )
+        assert result.ok is True
+    background_state[0] = (2, updated_background)
+    third = animator(
+        background_image=updated_background,
+        key_frame_paths={},
+        key_images={1: key_image},
+        duration_seconds=0.01,
+        fps=1,
+    )
+    fourth = animator(
+        background_image=updated_background,
+        key_frame_paths={},
+        key_images={1: key_image},
+        duration_seconds=0.01,
+        fps=1,
+    )
+
+    assert third.ok is True
+    assert fourth.ok is True
+    assert [name for name, _ in device.calls].count("set_touchscreen_image") == 1
+    assert [name for name, _ in device.calls].count("open") == 1
+    assert "panel update skipped" in (third.session_output_error or "")
+    # 静态键仍每轮重发
+    assert [entry for entry in device.calls if entry == ("set_key_image", 1)].count(
+        ("set_key_image", 1)
+    ) == 4
+    animator.close()
+
+
+def test_persistent_animator_repushes_all_plain_n4_static_keys_every_call(
+    tmp_path: Path,
+) -> None:
+    """普通 N4 每轮都必须重发全部静态键图，即使图片对象完全没变。
+
+    入参：`tmp_path` 提供临时图片目录；两轮 `play` 传入同一个 key 图对象且 revision 不变。
+    返回：无；断言通过表示 key 1 在两轮里各被写入一次，而 N4 Pro 仍然只写一次。
+    错误处理：若沿用对象身份差异策略，普通 N4 第二轮会漏写 key 1，断言失败。
+    副作用：只操作 fake 设备和 pytest 临时图片，不访问真实 N4。
+    """
+
+    plain_device = FakeN4Device()
+    key_image = Image.new("RGB", (112, 112), (7, 8, 9))
+    plain_animator = StreamDockN4ProPersistentAnimator(
+        manager=FakeUnifiedManager([plain_device]),
+        temp_dir=tmp_path,
+        sleep=lambda _: None,
+    )
+    plain_animator.set_key_image_update_provider(lambda: (1, {1: key_image}))
+
+    for _ in range(2):
+        result = plain_animator(
+            background_image=None,
+            key_frame_paths={},
+            key_images={1: key_image},
+            duration_seconds=0.01,
+            fps=1,
+        )
+        assert result.ok is True
+
+    plain_key_writes = [entry for entry in plain_device.calls if entry == ("set_key_image", 1)]
+    assert plain_key_writes == [("set_key_image", 1), ("set_key_image", 1)]
+    plain_animator.close()
+
+    pro_device = FakeN4ProUnifiedDevice()
+    pro_animator = StreamDockN4ProPersistentAnimator(
+        manager=FakeUnifiedManager([pro_device]),
+        temp_dir=tmp_path,
+        sleep=lambda _: None,
+    )
+    pro_animator.set_key_image_update_provider(lambda: (1, {1: key_image}))
+
+    for _ in range(2):
+        result = pro_animator(
+            background_image=Image.new("RGB", (800, 480), (1, 2, 3)),
+            key_frame_paths={},
+            key_images={1: key_image},
+            duration_seconds=0.01,
+            fps=1,
+        )
+        assert result.ok is True
+
+    pro_key_writes = [entry for entry in pro_device.calls if entry == ("set_key_image", 1)]
+    assert pro_key_writes == [("set_key_image", 1)]
+    pro_animator.close()
 
 
 def test_persistent_animator_closes_same_path_enumeration_wrapper(

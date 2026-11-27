@@ -8,6 +8,7 @@ token usage snapshot。默认读取函数会执行 `bunx ccusage ...`，但核�
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime
@@ -24,6 +25,33 @@ DEFAULT_CCUSAGE_CODEX_DAILY_COMMAND: Final[tuple[str, ...]] = (
     "--compact",
     "--json",
 )
+
+_NPX_CCUSAGE_CODEX_DAILY_COMMAND: Final[tuple[str, ...]] = (
+    "npx",
+    "-y",
+    "ccusage",
+    "codex",
+    "daily",
+    "--compact",
+    "--json",
+)
+
+
+def resolve_ccusage_codex_daily_command() -> tuple[str, ...]:
+    """解析可用的 ccusage 调用命令。
+
+    入参：无；优先使用已安装的 `bunx`，其次回退到 `npx -y`。
+    返回：完整命令元组；两者都不可用时返回 `bunx` 版本，让调用方得到原有的
+    FileNotFoundError 语义。
+    错误处理：只查询 `PATH`，不执行命令、不访问网络。
+    副作用：只读进程环境。
+    """
+
+    if shutil.which("bunx"):
+        return DEFAULT_CCUSAGE_CODEX_DAILY_COMMAND
+    if shutil.which("npx"):
+        return _NPX_CCUSAGE_CODEX_DAILY_COMMAND
+    return DEFAULT_CCUSAGE_CODEX_DAILY_COMMAND
 
 
 class CodexTokenPeriod(StrEnum):
@@ -344,23 +372,25 @@ def parse_ccusage_codex_daily_json(
 
 def read_codex_token_usage(
     *,
-    command: tuple[str, ...] = DEFAULT_CCUSAGE_CODEX_DAILY_COMMAND,
-    timeout_seconds: float = 10.0,
+    command: tuple[str, ...] | None = None,
+    timeout_seconds: float = 30.0,
     reference_date: date | None = None,
     runner: CcusageRunner | None = None,
 ) -> CodexTokenUsageSnapshot:
     """通过 ccusage 读取 Codex token usage。
 
-    入参：`command` 默认执行 `bunx ccusage codex daily --compact --json`；`timeout_seconds`
+    入参：`command` 默认自动探测 `bunx` 或 `npx` 版本的 ccusage 命令；`timeout_seconds`
     是外部命令超时；`reference_date` 控制周期聚合；`runner` 可注入以便测试不执行真实命令。
     返回：`CodexTokenUsageSnapshot`。
     错误处理：外部命令失败、超时或 JSON 非法时抛 ValueError。
-    副作用：无 runner 时会启动一个外部 `bunx ccusage ...` 进程，只读扫描 ccusage 支持的数据源。
+    副作用：无 runner 时会启动一个外部 ccusage 进程，只读扫描 ccusage 支持的数据源；
+    `npx` 回退首次运行可能联网获取包。
     """
 
     active_runner = runner or _run_ccusage_command
+    resolved_command = command or resolve_ccusage_codex_daily_command()
     try:
-        raw_output = active_runner(command, timeout_seconds)
+        raw_output = active_runner(resolved_command, timeout_seconds)
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,

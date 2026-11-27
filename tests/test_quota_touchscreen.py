@@ -9,14 +9,34 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from agent_deck.adapters.codex_quota import CodexQuotaSnapshot
 from agent_deck.rendering.appearance import DeckAppearanceSettings
-from agent_deck.rendering.quota_touchscreen import render_quota_panel, render_quota_touchscreen
+from agent_deck.rendering.n4_strip import N4_STRIP_SIZE, split_n4_strip
+from agent_deck.rendering.quota_touchscreen import (
+    render_n4_quota_strip,
+    render_quota_panel,
+    render_quota_touchscreen,
+)
 
 _DEFAULT_SECONDARY = object()
 """测试 helper 用于区分默认双窗口与显式缺失 secondary 的哨兵值。"""
+
+
+def test_n4_quota_keeps_labels_clear_of_seams_and_tracks_continuous() -> None:
+    """验证两行额度的标签避开接缝，同时进度条可横跨最后一条接缝。"""
+
+    strip = render_n4_quota_strip(_snapshot(reset_credits_available=2), window="all")
+    assert strip.size == N4_STRIP_SIZE
+    for seam in (176, 352):
+        boundary = strip.crop((seam - 5, 0, seam + 8, strip.height))
+        background = Image.new("RGB", boundary.size, strip.getpixel((0, 0)))
+        assert ImageChops.difference(boundary, background).getbbox() is None
+    tiles = split_n4_strip(strip)
+    for y in (28, 68):
+        assert tiles[13].getpixel((175, y)) == tiles[14].getpixel((0, y))
+        assert tiles[14].getpixel((0, y)) != strip.getpixel((0, 0))
 
 
 def test_render_quota_touchscreen_returns_n4pro_image() -> None:

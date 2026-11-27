@@ -9,7 +9,7 @@ backup_count = 2
 
 [hardware_renderer]
 enabled = true
-device_profile = "n4pro"
+device_profile = "auto"
 render_interval_seconds = 3.0
 fps = 10
 frame_root = "assets/codex/generated/n4pro-key-112-fps10"
@@ -18,6 +18,11 @@ frame_root = "assets/codex/generated/n4pro-key-112-fps10"
 mode = "passthrough"
 timeout_seconds = 25.0
 deny_message = "Denied by Agent Deck."
+
+[codex.app_state]
+# Codex App 线程超过该窗口（秒）没有新事件就不再被视为“活动 Agent”。
+# 默认 3600（1 小时）会让闲置一小时以上的线程从按键上消失；这里放宽到 6 小时。
+active_window_seconds = 21600
 
 [codex.pet]
 enabled = true

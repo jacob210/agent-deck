@@ -2,16 +2,16 @@
 
 **[简体中文](README.md)**
 
-> Bring local AI-agent status, subscription quota, task pets, and controlled actions to the physical surface of a MiraBox N4 Pro.
+> Bring local AI-agent status, subscription quota, task pets, and controlled actions to the physical surface of a MiraBox N4/N4 Pro.
 
-Agent Deck is a local hardware-console bridge for AI agents. It maps agent state, usage, task pets, and explicitly configured actions to MiraBox hardware, with a browser-based local configuration UI. Version **`0.2.0`** supports **macOS + MiraBox N4 Pro + Codex**; other operating systems, hardware models, and agent platforms do not yet carry compatibility guarantees.
+Agent Deck is a local hardware-console bridge for AI agents. It maps agent state, usage, task pets, and explicitly configured actions to MiraBox hardware, with a browser-based local configuration UI. Version **`0.2.0`** supports **macOS + MiraBox N4/N4 Pro + Codex**. The standard N4 supports ten LCD keys, four rotary controls, and four tappable touch-bar display areas.
 
 ## Product Video
 
 https://github.com/user-attachments/assets/f0283ca5-a5c8-419b-9235-635c6c82fd5f
 
 visit the
-[intro page](https://breakstring.github.io/agent-deck/) 
+This branch extends upstream Agent Deck to support the standard N4 and N4 Pro concurrently. [Upstream repository](https://github.com/breakstring/agent-deck) · [Upstream project site](https://breakstring.github.io/agent-deck/)
 
 ## Why Agent Deck
 
@@ -24,13 +24,26 @@ Agent ingress -> NormalizedEvent -> AgentStateStore -> DeckMode/LayoutPlan
              -> HardwareSurface -> InteractionIntent/ActionExecutor
 ```
 
-Codex and the N4 Pro are the currently verified combination; the core architecture leaves room for other agents and hardware.
+## Run N4 and N4 Pro together
+
+Both models can run concurrently on the same Mac. Each device has its own local service and key and dial settings. The displays can show Codex activity, subscription limits, token usage, and pets.
+
+Quit the official StreamDock app, then install the dependencies and start both services from the project directory.
+
+```bash
+uv sync --locked
+AGENT_DECK_STREAMDOCK_SDK_PATH="$PWD/vendor/streamdock-python-sdk/src" bash scripts/agent-deck-dual.sh start
+```
+
+Use the link in either configuration page to switch models. [N4 Pro configuration](http://127.0.0.1:8765/) · [N4 configuration](http://127.0.0.1:8766/)
+
+The standard N4 sends its touch-bar image through four display regions. Some content may still be clipped on the physical display. The N4 Pro supports full-frame touch-bar updates. [Setup and troubleshooting (Chinese)](N4_USER_GUIDE.zh-CN.md) · [Hardware test report](N4_TEST_REPORT.md)
 
 ## Web Configuration
 
 ![Agent Deck local web configuration: N4 Pro preview, key purpose, and save-and-apply control](assets/agent-deck/config.png)
 
-The local configuration page uses the N4 Pro preview as its workspace. Select a key or knob to edit it; changes appear in the GUI preview first and reach a connected device only after you choose **Save and Apply**. You can configure:
+The local configuration page displays the selected model's layout. Select a key or knob to edit it. Changes appear in the preview first and reach a connected device after you choose **Save and Apply**. You can configure:
 
 - Ten LCD main keys for local apps, URLs, keyboard shortcuts, subscription/quota, token/cost usage,
   agent-status entry points, and a Codex pet. ChatGPT/Codex launcher keys can also show a temporary
@@ -83,7 +96,7 @@ configuration, remote-asset safety, and diagnostics.
 | --- | --- |
 | Project version | `0.2.0` |
 | Operating system | macOS is the verified target. Windows and Linux are not formally supported yet. |
-| Physical hardware | MiraBox N4 Pro. The architecture leaves room for other StreamDock/MiraBox models, but they are not released as supported targets. |
+| Physical hardware | MiraBox N4 and N4 Pro can run concurrently with separate settings. Tap the N4 touch bar to switch panels. Swipe directions still await verification. |
 | Agent | Local Codex App/CLI state, ChatGPT SSH remote-task observation, quota, hooks, and pet presentation. |
 | Python | Python 3.11 or later. |
 | Usage trends | Optional: Bun's `bunx` and `ccusage`. Without them, other features still run, but token/cost trends are unavailable. |
@@ -93,7 +106,7 @@ configuration, remote-asset safety, and diagnostics.
 Read the full [usage guide](docs/guides/using-agent-deck.en.md) for installation, hardware ownership, and troubleshooting. This is the shortest path to start the local UI with fake hardware:
 
 ```bash
-git clone https://github.com/breakstring/agent-deck.git
+git clone --branch n4-port https://github.com/jacob210/agent-deck.git
 cd agent-deck
 uv sync --all-groups
 
@@ -111,6 +124,8 @@ scripts/agent-deckd-tmux.sh stop
 ```
 
 To take ownership of an N4 Pro, first quit the official MiraBox/StreamDock application and inspect device hints with `doctor`. If the SDK dynamic library is not compatible on macOS, point `AGENT_DECK_STREAMDOCK_SDK_PATH` to the official Python SDK. See [Run with Physical Hardware](docs/guides/using-agent-deck.en.md#run-with-physical-hardware).
+
+See the [N4 series guide in Chinese](N4_USER_GUIDE.zh-CN.md) for standard N4 setup, dual-device operation, USB reconnection, and hardware diagnostics.
 
 ## Codex Integration and Safety Boundaries
 
@@ -160,6 +175,7 @@ uv run agent-deckd --host 127.0.0.1 --port 8765
 - [Contributing guide (English)](CONTRIBUTING.md)
 - [贡献指南（中文）](CONTRIBUTING.zh-CN.md)
 - [Project roadmap](docs/references/agent-deck-roadmap.md): longer-term direction, phase boundaries, and open validation items.
+- [MiraBox N4 adaptation notes](docs/references/mbox-n4-adaptation.md): device evidence, adaptation boundaries, and validation commands.
 
 ## Development and Verification
 

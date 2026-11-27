@@ -97,6 +97,11 @@ const el = {
   petsPanelControl: document.getElementById("petsPanelControl"),
   appearanceControl: document.getElementById("appearanceControl"),
   devicePreview: document.querySelector(".n4-pro"),
+  deviceStage: document.getElementById("deviceStage"),
+  deviceLabel: document.getElementById("deviceLabel"),
+  peerDeviceLink: document.getElementById("peerDeviceLink"),
+  displayPreviewLabel: document.getElementById("displayPreviewLabel"),
+  n4StripPreview: document.getElementById("n4StripPreview"),
   selectedEyebrow: document.getElementById("selectedEyebrow"),
   selectedTitle: document.getElementById("selectedTitle"),
   selectedSubtitle: document.getElementById("selectedSubtitle"),
@@ -573,6 +578,14 @@ function bindingFromUiKey(key) {
 
 /** 渲染硬件键位的配置预览；真实宠物帧由 daemon 的硬件 provider 提供。 */
 function renderKeyFace(key) {
+  const hardwarePreview = state.status?.hardware_preview;
+  if (
+    state.status?.hardware_capabilities?.device_id === "mirabox.n4"
+    && !key.dirty
+    && hardwarePreview?.keys.includes(key.index + 1)
+  ) {
+    return `<img class="applied-key-image" src="/ui/hardware-preview/key/${key.index + 1}.png?rev=${hardwarePreview.key_revision}" alt="">`;
+  }
   if (key.kind === "unassigned") {
     return '<div class="unassigned-mark">+</div>';
   }
@@ -1804,17 +1817,46 @@ function renderAppList() {
   });
 }
 
+/** 根据 daemon 的型号和能力更新布局、可用控件及当前连接状态。 */
 function renderRuntime() {
   const renderer = state.status?.streamdock_n4pro_renderer;
+  const profile = state.status?.hardware_capabilities || state.controlCapabilities?.device_profile;
+  const model = profile?.device_id === "mirabox.n4" ? "N4" : "N4 Pro";
   const ok = renderer?.last_result?.ok === true;
   const agents = runtimeAgents();
   const panel = state.status?.logical_panel?.selection?.active_kind || "brand";
 
   el.deviceDot.classList.toggle("connected", ok);
-  el.deviceState.textContent = ok ? "N4 Pro · 已连接" : "N4 Pro · 未连接";
+  el.deviceState.textContent = `${model} · ${ok ? "已连接" : "未连接"}`;
+  el.devicePreview.dataset.deviceProfile = profile?.device_id || "mirabox.n4pro";
+  const columns = profile?.physical_layout?.main?.columns ?? 5;
+  el.keyGrid.style.setProperty("--device-main-columns", String(columns));
+  el.deviceLabel.textContent = model;
+  el.deviceStage.setAttribute("aria-label", `${model} 布局预览`);
+  el.knobStrip.setAttribute("aria-label", `${model} 旋钮配置`);
+  el.lightingControl.hidden = profile ? !profile.light?.has_rgb_led : false;
+  el.displayPreviewLabel.textContent = model === "N4" ? "触条预览" : "Touch bar preview";
+  renderN4StripPreview(model);
+  document.title = `Agent Deck · ${model}`;
   el.rendererState.textContent = ok ? "renderer: ok" : `renderer: ${renderer?.last_error || "unknown"}`;
   el.agentState.textContent = `agents: ${agents.length}`;
   el.panelState.textContent = `panel: ${panel}`;
+}
+
+/** 显示同一时刻的 N4 触条图；草稿和 Pro 仍用普通预览。 */
+function renderN4StripPreview(model) {
+  const preview = state.status?.hardware_preview;
+  const blocks = model === "N4" && !state.dirty ? preview?.strip_blocks ?? [] : [];
+  el.n4StripPreview.hidden = blocks.length === 0;
+  const revision = blocks.length ? String(preview.strip_revision) : "";
+  if (el.n4StripPreview.dataset.revision === revision) return;
+  el.n4StripPreview.dataset.revision = revision;
+  if (revision) {
+    const image = el.n4StripPreview.querySelector("img") || document.createElement("img");
+    image.src = `/ui/hardware-preview/strip.png?rev=${revision}`;
+    image.alt = "";
+    if (!image.parentNode) el.n4StripPreview.append(image);
+  }
 }
 
 function setStatusChip(element, text, variant) {
@@ -1902,7 +1944,7 @@ async function refreshStatus() {
     reconcileHardwareApply();
     renderPassiveRuntimeRefresh();
   } catch (error) {
-    el.deviceState.textContent = "N4 Pro · 状态不可用";
+    el.deviceState.textContent = `${el.deviceLabel.textContent} · 状态不可用`;
     el.rendererState.textContent = `renderer: ${error.message}`;
   }
 }
@@ -2322,6 +2364,12 @@ el.saveButton.addEventListener("click", saveAndApply);
 el.themeToggle?.addEventListener("click", () => {
   applyTheme(state.theme === "light" ? "dark" : "light", { persist: true });
 });
+el.peerDeviceLink?.addEventListener("click", (event) => {
+  if (state.dirty && !window.confirm("当前设备有未保存的配置。切换设备会放弃本页草稿，继续吗？")) {
+    event.preventDefault();
+  }
+});
+
 el.lightingControl?.addEventListener("click", () => {
   state.selectedSurface = "lighting";
   render();

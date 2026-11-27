@@ -18,7 +18,9 @@ from agent_deck.adapters.codex_tokens import (
     CodexTokenUsageStats,
 )
 from agent_deck.rendering.status_key import (
+    render_panel_hud_key_image,
     render_quota_status_key_image,
+    render_unavailable_status_key_image,
     render_usage_summary_key_image,
     usage_sparkline_values,
 )
@@ -323,3 +325,35 @@ def _stats(*, total_tokens: int, cost_usd: float) -> CodexTokenUsageStats:
         total_tokens=total_tokens,
         cost_usd=cost_usd,
     )
+
+
+def test_unavailable_status_key_image_is_visible_and_sized() -> None:
+    """数据源缺失时必须渲染可见占位图，而不是让按键保持黑屏。
+
+    入参：无；使用默认 112x112 尺寸。
+    返回：无返回值；断言通过代表占位图为 RGB、尺寸正确且不是纯黑。
+    错误处理：尺寸或色彩契约不满足时由 pytest 报告。
+    副作用：只在内存中绘制 Pillow 图像。
+    """
+
+    image = render_unavailable_status_key_image()
+
+    assert image.mode == "RGB"
+    assert image.size == (112, 112)
+    assert image.getextrema() != ((0, 0), (0, 0), (0, 0))
+
+
+def test_panel_hud_key_image_renders_label() -> None:
+    """旋钮面板 HUD 应渲染成可见的 112x112 RGB 按键图。
+
+    入参：无；使用 `QUOTA` 标签。
+    返回：无返回值；断言通过代表 HUD 反馈图可用。
+    错误处理：尺寸、模式或全黑时由 pytest 报告。
+    副作用：只在内存中绘制 Pillow 图像。
+    """
+
+    image = render_panel_hud_key_image("QUOTA")
+
+    assert image.mode == "RGB"
+    assert image.size == (112, 112)
+    assert image.getextrema() != ((0, 0), (0, 0), (0, 0))

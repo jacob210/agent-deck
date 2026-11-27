@@ -401,6 +401,55 @@ def test_select_active_codex_app_sessions_filters_and_infers_status(
     assert sessions[0].reason == "pending tool call: shell"
 
 
+def test_active_app_session_tracks_turn_between_tool_calls(tmp_path: Path) -> None:
+    """逐行写入临时 rollout，验证工具间的活动状态和匹配的结束事件。"""
+
+    rollout = tmp_path / "active.jsonl"
+    now = datetime(2026, 6, 18, 12, tzinfo=UTC)
+    report = CodexAppStateReport(
+        codex_home=str(tmp_path),
+        state_db_path=str(tmp_path / "state.sqlite"),
+        threads=(
+            CodexAppThreadSnapshot(
+                thread_id="active-thread",
+                title="实时会话",
+                cwd=None,
+                rollout_path=str(rollout),
+                updated_at=int(now.timestamp()),
+                status="idle",
+            ),
+        ),
+    )
+    rows = [
+        ("event_msg", {"type": "task_started", "turn_id": "current"}, AgentStatus.THINKING),
+        (
+            "response_item",
+            {"type": "function_call", "call_id": "tool", "name": "shell"},
+            AgentStatus.RUNNING_TOOL,
+        ),
+        (
+            "response_item",
+            {"type": "function_call_output", "call_id": "tool"},
+            AgentStatus.THINKING,
+        ),
+        ("event_msg", {"type": "task_complete", "turn_id": "older"}, AgentStatus.THINKING),
+        ("event_msg", {"type": "task_complete", "turn_id": "current"}, AgentStatus.IDLE),
+        ("event_msg", {"type": "task_started", "turn_id": "next"}, AgentStatus.THINKING),
+        ("event_msg", {"type": "turn_aborted", "turn_id": "next"}, AgentStatus.IDLE),
+    ]
+    for row_type, payload, status in rows:
+        with rollout.open("a", encoding="utf-8") as handle:
+            row = {"type": row_type, "timestamp": now.isoformat(), "payload": payload}
+            handle.write(json.dumps(row) + "\n")
+        session = select_active_codex_app_sessions(report, now=now)[0]
+        assert session.status == status
+        if status == AgentStatus.IDLE:
+            assert session.finished_turn == (payload["turn_id"], now)
+            assert "finished_turn" not in session.model_dump()
+        else:
+            assert session.finished_turn is None
+
+
 def test_select_active_codex_app_sessions_excludes_subagent_threads(
     tmp_path: Path,
 ) -> None:

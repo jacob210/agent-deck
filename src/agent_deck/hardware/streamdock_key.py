@@ -18,6 +18,10 @@ from typing import Protocol
 from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
+from agent_deck.hardware.streamdock_devices import (
+    StreamDockModel,
+    select_streamdock_device,
+)
 from agent_deck.hardware.streamdock_probe import _prepend_sdk_path_from_env
 
 
@@ -151,7 +155,7 @@ def render_key_image_to_n4pro(
         )
 
     active_manager = manager if manager is not None else _load_default_manager()
-    device = _first_n4pro_device(active_manager.enumerate())
+    device = select_streamdock_device(active_manager.enumerate(), model=StreamDockModel.N4_PRO)
     if device is None:
         return StreamDockKeyRenderResult(
             ok=False,
@@ -225,23 +229,6 @@ def _load_default_manager() -> StreamDockKeyManagerLike:
     from StreamDock.DeviceManager import DeviceManager
 
     return DeviceManager()
-
-
-def _first_n4pro_device(
-    devices: list[StreamDockKeyDeviceLike],
-) -> StreamDockKeyDeviceLike | None:
-    """从枚举结果里选择第一个 N4 Pro 设备。
-
-    入参：`devices` 是 SDK manager 返回的 device 列表。
-    返回：类名包含 `N4Pro` 的首个设备；没有时返回 None。
-    错误处理：本函数不主动抛异常。
-    副作用：无；只读取内存对象类型名。
-    """
-
-    for device in devices:
-        if "N4Pro" in type(device).__name__:
-            return device
-    return None
 
 
 def _save_temp_png(image: Image.Image, *, temp_dir: Path | None) -> Path:

@@ -12,6 +12,7 @@ import platform
 import subprocess
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
@@ -28,7 +29,9 @@ from agent_deck.adapters.codex_builtin_pets import (
 from agent_deck.adapters.codex_pet import (
     CodexAppPetActorSnapshot,
     CodexPetAsset,
+    CodexPetLoadError,
     CodexPetResolution,
+    CodexPetResolutionStatus,
     CodexPetResolver,
     PetActivitySnapshot,
     derive_codex_app_pet_activity,
@@ -278,6 +281,7 @@ class CodexPetRuntime:
             self._builtin_catalog_snapshot = catalog_snapshot
         try:
             resolution = self._resolver.resolve(now=resolved_at)
+            resolution = self._resolve_local_builtin(resolution, catalog_snapshot)
         except Exception as exc:  # noqa: BLE001 - 第三方图片解码不能终止 daemon。
             self.mark_refresh_error(exc, updated_at=resolved_at)
             self._refresh_panel_actor_assets()
@@ -506,6 +510,30 @@ class CodexPetRuntime:
             self._remote_custom_pet_resolutions.pop(host_key, None)
         self._refresh_panel_actor_assets()
 
+    def _resolve_local_builtin(
+        self,
+        resolution: CodexPetResolution,
+        snapshot: CodexBuiltinPetCatalogSnapshot,
+    ) -> CodexPetResolution:
+        """给选择匹配的内置宠物加载内存图集，保留加载失败的诊断。"""
+
+        selected = resolution.selected_avatar_id
+        if not selected or resolution.status != CodexPetResolutionStatus.BUILTIN_UNSUPPORTED:
+            return resolution
+        descriptor = snapshot.descriptor_by_id.get(selected.removeprefix("builtin:"))
+        if descriptor is None:
+            return resolution
+        try:
+            asset = self._builtin_catalog.load_asset(
+                descriptor, loaded_at=resolution.updated_at,
+            )
+        except CodexPetLoadError as exc:
+            return replace(resolution, error=_short_error("内置宠物加载失败", exc))
+        return replace(
+            resolution, status=CodexPetResolutionStatus.LOADED,
+            asset=asset, warnings=asset.warnings, error=None,
+        )
+
     def _refresh_panel_actor_assets(self) -> None:
         """按当前策略为全部活动角色解析素材并原子替换分配。
 
@@ -537,6 +565,8 @@ class CodexPetRuntime:
         assets: dict[str, CodexPetAsset] = {}
         assignments: dict[str, str] = {}
         loaded_builtin_ids: set[str] = set()
+        if local_asset is not None and local_asset.selected_avatar_id.startswith("builtin:"):
+            loaded_builtin_ids.add(local_asset.selected_avatar_id.removeprefix("builtin:"))
         errors: list[str] = []
 
         def load_builtin(asset_id: str) -> CodexPetAsset | None:

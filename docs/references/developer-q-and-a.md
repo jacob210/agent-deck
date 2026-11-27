@@ -224,3 +224,44 @@ export AGENT_DECK_QUOTA_PRESENTATION="/path/to/quota-presentation.json"
 - `src/agent_deck/hardware/streamdock_probe.py`：安全只读探针边界。
 - [MVP 设计](../superpowers/specs/2026-06-12-agent-deck-mvp-design.md)：整体分层和真实硬件所有权。
 - [长期 roadmap](agent-deck-roadmap.md)：当前实现状态与后续设备扩展。
+
+## 为什么 Token/用量和订阅/限额按键曾经全黑？
+
+两个数据源默认命令不在 `PATH` 上时会永久失败，而不是降级显示：
+
+- quota 依赖 `codex -s read-only -a never app-server`。只装 Codex Desktop App 时
+  `codex` 不在 `PATH`，`codex_quota.last_error` 是 `FileNotFoundError: 'codex'`。
+- token 用量依赖 `bunx ccusage ...`。没装 bun 时 `codex_tokens.last_error` 是
+  `ValueError: ccusage command failed: ... 'bunx'`。
+
+而 `_key_images_from_layout` 原先在 snapshot 为 `None` 时直接跳过该键，硬件上就是纯黑，
+用户无法区分“没配置”和“暂时没数据”。
+
+现在的处理：
+
+- `resolve_codex_app_server_command()` 先查 `PATH`，再回退到 Codex Desktop App 内置
+  `/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex`。
+- `resolve_ccusage_codex_daily_command()` 优先 `bunx`，其次 `npx -y ccusage ...`；
+  token 读取超时默认提高到 30 秒，覆盖 npx 首次冷启动。
+- quota/usage 键在 snapshot 为 `None` 时渲染 `render_unavailable_status_key_image()`
+  占位图（`— / N/A`），不再黑屏。
+
+注意：npx 首次运行需要联网获取 ccusage 包；quota/token 轮询间隔默认 5 分钟，数据最多滞后
+一个周期。
+
+## Agent 状态键为什么会变黑？
+
+Agent 键只显示"活动 Agent"。扫描 Codex App 状态库时，thread 的 `updated_at` 超过
+`active_window_seconds`（默认 3600 秒）就会被过滤掉；槽位没有 agent 绑定后既没有动画帧
+也没有静态图，硬件上就是纯黑按键。
+
+`active_window_seconds` 现在可以在 `agent-deck.toml` 配置：
+
+```toml
+[codex.app_state]
+active_window_seconds = 21600
+```
+
+CLI 的 `--codex-app-active-window-seconds` 仍然可覆盖该配置；不传时使用 TOML 值。
+如果放宽窗口后仍是黑屏，说明确实没有任何 Codex thread 落在窗口内（例如 Codex App
+没有运行），那是数据源问题而不是渲染问题。

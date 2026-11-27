@@ -1,7 +1,7 @@
 """Codex Desktop App 本地状态的只读扫描与事件转换。
 
 本模块负责读取 Codex App 写入本机的 `state_*.sqlite` 和 thread rollout JSONL，
-识别仍未返回 `function_call_output` 的 `request_user_input` 调用，并把它们转换成
+识别活动轮次和未完成工具调用，并把仍未响应的 `request_user_input` 调用转换成
 Agent Deck 能消费的 `input.requested` 事件。它不启动 Codex、不操作 App UI、不写
 `~/.codex`、不连接 daemon，也不修改 SQLite 或 JSONL；调用方如果要同步到 daemon，
 必须显式把生成的事件发送出去。
@@ -121,6 +121,7 @@ class CodexAppActiveSession(BaseModel):
     Agent Deck 内部状态枚举，`reason` 解释判定；远端没有可安全复用的本地 rollout path，
     因此该字段可空；``execution_host_*`` 和 ``is_remote`` 为 daemon 提供 host-aware identity。
     父子 thread metadata 会透传给 daemon，但默认选择器已经排除 child thread。
+    `finished_turn` 是本地 rollout 匹配到的结束轮次 ID 和时间，只用于状态归约。
     返回：不可变 Pydantic model，可由 CLI/daemon 渲染按钮或输出诊断 JSON。
     错误处理：字段类型或状态枚举非法时由 Pydantic 报告。
     副作用：模型自身不读取文件、不访问 Codex、不操作硬件。
@@ -135,6 +136,7 @@ class CodexAppActiveSession(BaseModel):
     updated_at: int
     status: AgentStatus
     reason: str
+    finished_turn: tuple[str, datetime] | None = Field(default=None, exclude=True)
     parent_thread_id: str | None = None
     thread_source: str | None = None
     is_child_thread: bool = False
@@ -233,7 +235,7 @@ def select_active_codex_app_sessions(
             continue
         if _thread_matches_exclude_patterns(thread, normalized_patterns):
             continue
-        status, reason = _infer_thread_agent_status(thread)
+        status, reason, finished_turn = _infer_thread_agent_status(thread)
         sessions.append(
             CodexAppActiveSession(
                 thread_id=thread.thread_id,
@@ -243,6 +245,7 @@ def select_active_codex_app_sessions(
                 updated_at=thread.updated_at,
                 status=status,
                 reason=reason,
+                finished_turn=finished_turn,
                 parent_thread_id=thread.parent_thread_id,
                 thread_source=thread.thread_source,
                 is_child_thread=thread.is_child_thread,
@@ -554,36 +557,44 @@ def _latest_pending_user_input(rollout_path: Path) -> CodexUserInputRequest | No
     return max(pending, key=lambda request: (request.requested_at, request.line_number))
 
 
-def _infer_thread_agent_status(thread: CodexAppThreadSnapshot) -> tuple[AgentStatus, str]:
+def _infer_thread_agent_status(
+    thread: CodexAppThreadSnapshot,
+) -> tuple[AgentStatus, str, tuple[str, datetime] | None]:
     """根据 Codex App thread 快照和 rollout 粗略推断 Agent 状态。
 
     入参：`thread` 是扫描器已经解析出的 thread 快照。
-    返回：`(AgentStatus, reason)`；优先返回等待用户输入，其次返回仍有未完成工具调用，
-    否则把最近有效会话归为 idle。
-    错误处理：rollout 文件不存在或无法读出未完成工具调用时降级为 idle；JSON 单行错误被跳过。
+    返回：状态、原因和已确认结束轮次的 ID 与时间。依次检查等待输入、工具、活动轮次和空闲。
+    错误处理：rollout 文件不存在时降级为 idle；JSON 单行错误被跳过。
     副作用：只读解析 rollout JSONL；不修改 Codex 文件、不连接 daemon、不操作硬件。
     """
 
     if thread.pending_user_input is not None:
-        return AgentStatus.WAITING_USER, "pending request_user_input"
-    pending_tool = _latest_pending_non_user_tool_call(Path(thread.rollout_path))
+        return AgentStatus.WAITING_USER, "pending request_user_input", None
+    pending_tool, turn_active, finished_turn = _read_rollout_activity(Path(thread.rollout_path))
     if pending_tool is not None:
-        return AgentStatus.RUNNING_TOOL, f"pending tool call: {pending_tool}"
-    return AgentStatus.IDLE, "recent unarchived thread"
+        return AgentStatus.RUNNING_TOOL, f"pending tool call: {pending_tool}", None
+    if turn_active:
+        return AgentStatus.THINKING, "active Codex turn", None
+    return AgentStatus.IDLE, "recent unarchived thread", finished_turn
 
 
-def _latest_pending_non_user_tool_call(rollout_path: Path) -> str | None:
-    """找出 rollout 中最新一个未返回 output 的非 `request_user_input` 工具调用。
+def _read_rollout_activity(
+    rollout_path: Path,
+) -> tuple[str | None, bool, tuple[str, datetime] | None]:
+    """读取 rollout 中最后一个未完成的普通工具和当前轮次状态。
 
     入参：`rollout_path` 是 thread 对应 JSONL 文件。
-    返回：工具名；没有未完成普通工具调用或文件缺失时返回 None。
+    返回：工具名、轮次是否仍在运行及最后一轮的结束凭据。缺失文件时返回 `(None, False, None)`。
+    新轮次和匹配的结束事件都会清除上一轮未完成的工具调用。
     错误处理：单行 JSON 或字段结构异常会跳过该行；文件编码错误由运行时传播。
     副作用：只读打开 rollout 文件。
     """
 
     if not rollout_path.exists():
-        return None
+        return None, False, None
 
+    active_turn_id: str | None = None
+    finished_turn: tuple[str, datetime] | None = None
     pending_calls: dict[str, tuple[str, int]] = {}
     with rollout_path.open("r", encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, start=1):
@@ -593,10 +604,33 @@ def _latest_pending_non_user_tool_call(rollout_path: Path) -> str | None:
             payload = row.get("payload")
             if not isinstance(payload, Mapping):
                 continue
+            payload_type = payload.get("type")
+            if row.get("type") == "event_msg":
+                turn_id = _optional_string(payload.get("turn_id"))
+                if turn_id is None:
+                    continue
+                if payload_type == "task_started" and turn_id != active_turn_id:
+                    active_turn_id = turn_id
+                    finished_turn = None
+                    pending_calls.clear()
+                if (
+                    payload_type in ("task_complete", "turn_aborted")
+                    and turn_id == active_turn_id
+                ):
+                    active_turn_id = None
+                    pending_calls.clear()
+                    timestamp = _optional_string(row.get("timestamp"))
+                    if timestamp is not None:
+                        try:
+                            ended_at = _ensure_utc(datetime.fromisoformat(timestamp))
+                        except ValueError:
+                            pass
+                        else:
+                            finished_turn = (turn_id, ended_at)
+                continue
             call_id = _optional_string(payload.get("call_id"))
             if not call_id:
                 continue
-            payload_type = payload.get("type")
             if payload_type == "function_call_output":
                 pending_calls.pop(call_id, None)
                 continue
@@ -608,9 +642,9 @@ def _latest_pending_non_user_tool_call(rollout_path: Path) -> str | None:
             pending_calls[call_id] = (name, line_number)
 
     if not pending_calls:
-        return None
+        return None, active_turn_id is not None, finished_turn
     name, _ = max(pending_calls.values(), key=lambda item: item[1])
-    return name
+    return name, active_turn_id is not None, finished_turn
 
 
 def _thread_matches_exclude_patterns(

@@ -2,15 +2,15 @@
 
 **[English](README.en.md)**
 
-> 把本机 AI Agent 的运行状态、订阅额度、任务宠物与可控操作，带到妙联宝 N4 Pro 的硬件表面。
+> 把本机 AI Agent 的运行状态、订阅额度、任务宠物与可控操作，带到妙联宝 N4/N4 Pro 的硬件表面。
 
-Agent Deck 是一个运行在本机的 AI Agent 硬件控制台桥接项目。它将 Agent 的状态、用量、任务宠物和经过明确配置的操作映射到妙联宝设备，并提供浏览器中的本地配置界面。当前版本 **`0.2.0`** 支持 **macOS + MiraBox N4 Pro + Codex**；其他操作系统、硬件型号与 Agent 平台暂不作兼容性承诺。
+Agent Deck 是一个运行在本机的 AI Agent 硬件控制台桥接项目。它将 Agent 的状态、用量、任务宠物和经过明确配置的操作映射到妙联宝设备，并提供浏览器中的本地配置界面。当前版本 **`0.2.0`** 支持 **macOS + MiraBox N4/N4 Pro + Codex**。标准版 N4 支持 10 个 LCD 键、四个旋钮和四块可点按的触条显示区域。
 
 ## 产品演示
 
 https://github.com/user-attachments/assets/f0283ca5-a5c8-419b-9235-635c6c82fd5f
 
-前往[介绍页面](https://breakstring.github.io/agent-deck/)
+本分支基于 Agent Deck 上游，增加标准版 N4 与 N4 Pro 的并行支持。 [上游仓库](https://github.com/breakstring/agent-deck) · [上游介绍页面](https://breakstring.github.io/agent-deck/)
 
 
 ## 它解决什么问题
@@ -24,13 +24,26 @@ Agent ingress -> NormalizedEvent -> AgentStateStore -> DeckMode/LayoutPlan
              -> HardwareSurface -> InteractionIntent/ActionExecutor
 ```
 
-当前已验证的组合是 Codex 与 N4 Pro；核心架构仍为其他 Agent 与硬件保留扩展空间。
+## MiraBox N4 与 N4 Pro 双机支持
+
+两款设备可在同一台 macOS 电脑上同时使用。Agent Deck 为每台设备运行独立的本地服务，并分别保存按键和旋钮配置。屏幕可显示 Codex 任务状态、订阅额度、Token 用量和宠物。
+
+退出官方 StreamDock 应用后，在项目目录安装依赖并启动双机服务。
+
+```bash
+uv sync --locked
+AGENT_DECK_STREAMDOCK_SDK_PATH="$PWD/vendor/streamdock-python-sdk/src" bash scripts/agent-deck-dual.sh start
+```
+
+两个配置页顶部均可切换型号。 [N4 Pro 配置页](http://127.0.0.1:8765/) · [N4 配置页](http://127.0.0.1:8766/)
+
+标准版 N4 将一张触条画面通过四个区域发送，部分画面仍可能出现实体裁切。N4 Pro 使用整帧触条输出。 [安装与排障](N4_USER_GUIDE.zh-CN.md) · [真机测试报告](N4_TEST_REPORT.md)
 
 ## Web 配置界面
 
 ![Agent Deck 本地 Web 配置界面：N4 Pro 预览、按键用途与保存应用操作](assets/agent-deck/config.png)
 
-本地配置页以 N4 Pro 预览为操作入口。选择按键或旋钮后，修改会先反映在 GUI 预览中；只有点击“保存并应用”才会下发到已连接的设备。可以配置：
+本地配置页按设备型号显示布局。选择按键或旋钮后，修改会先反映在预览中。点击“保存并应用”会将设置下发到已连接的设备。可以配置：
 
 - 10 个 LCD 主按键的本地 App、网址、键盘快捷键、订阅/额度、Token/金额用量、Agent 状态与
   Codex 宠物；ChatGPT/Codex App 启动键还可在任务活跃时临时显示宠物状态。
@@ -77,7 +90,7 @@ Agent Deck 在运行时只读复用 Codex/ChatGPT 已有的宠物资源，不在
 | --- | --- |
 | 项目版本 | `0.2.0` |
 | 操作系统 | macOS 为已验证目标。Windows 和 Linux 暂未正式支持。 |
-| 真实硬件 | MiraBox N4 Pro。架构为其他 StreamDock/MiraBox 型号留有扩展空间，但尚未作为可用目标发布。 |
+| 真实硬件 | MiraBox N4 和 N4 Pro 支持独立配置及同时连接。N4 触条支持点按切换面板，滑动方向仍待验证。 |
 | Agent | Codex 本地 App/CLI 状态、ChatGPT SSH 远端任务观察、quota、hook 与宠物展示。 |
 | Python | Python 3.11 或更高版本。 |
 | 用量趋势 | 可选依赖 Bun 的 `bunx` 与 `ccusage`；缺失时，其他功能可继续运行，但 Token/金额趋势不可用。 |
@@ -87,7 +100,7 @@ Agent Deck 在运行时只读复用 Codex/ChatGPT 已有的宠物资源，不在
 完整安装、硬件接管与排障说明请阅读[使用指南](docs/guides/using-agent-deck.zh-CN.md)。下面是以 fake hardware 启动本地配置页的最短路径：
 
 ```bash
-git clone https://github.com/breakstring/agent-deck.git
+git clone --branch n4-port https://github.com/jacob210/agent-deck.git
 cd agent-deck
 uv sync --all-groups
 
@@ -105,6 +118,8 @@ scripts/agent-deckd-tmux.sh stop
 ```
 
 若要接管 N4 Pro，请先退出官方 MiraBox/StreamDock 应用，并在启动前通过 `doctor` 检查设备线索。macOS 上 SDK 动态库不兼容时，需要将 `AGENT_DECK_STREAMDOCK_SDK_PATH` 指向官方 Python SDK；具体做法见[真实硬件运行](docs/guides/using-agent-deck.zh-CN.md#真实硬件运行)。
+
+标准版 N4、双设备同时运行、USB 重连及真机诊断见 [N4 系列使用和验证](N4_USER_GUIDE.zh-CN.md)。
 
 ## Codex 集成与安全边界
 
@@ -158,6 +173,7 @@ uv run agent-deckd --host 127.0.0.1 --port 8765
 - [贡献指南（中文）](CONTRIBUTING.zh-CN.md)
 - [Contributing guide (English)](CONTRIBUTING.md)
 - [项目路线图](docs/references/agent-deck-roadmap.md)：长期方向、阶段边界与待验证事项。
+- [MiraBox N4 适配说明](docs/references/mbox-n4-adaptation.md)：N4 设备证据、改造边界和验证命令。
 
 ## 开发与验证
 

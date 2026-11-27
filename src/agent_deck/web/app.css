@@ -175,8 +175,14 @@ button:focus-visible,
   white-space: nowrap;
 }
 
+.device-navigation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
 .device-pill {
-  justify-self: center;
   display: inline-flex;
   align-items: center;
   gap: 9px;
@@ -187,6 +193,13 @@ button:focus-visible,
   background: var(--control-bg-strong);
   color: var(--muted);
   font-size: 13px;
+}
+
+#peerDeviceLink {
+  color: inherit;
+  font-size: 0.85rem;
+  white-space: nowrap;
+  text-underline-offset: 0.2em;
 }
 
 .status-dot {
@@ -202,7 +215,7 @@ button:focus-visible,
 }
 
 .top-actions {
-  justify-self: end;
+  justify-self: center;
   display: flex;
   align-items: center;
   gap: 12px;
